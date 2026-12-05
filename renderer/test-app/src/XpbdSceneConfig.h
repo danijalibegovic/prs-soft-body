@@ -91,7 +91,7 @@ struct XpbdBallParams
     // height. Applied once per substep: set by BulletPreset() from 0.005/frame.
     float damping = 0.0f;               // per substep
     float friction = 1.0f;              // Bullet kDF
-    float ground_friction = 0.8f;       // Bullet ground body friction
+    float ground_friction = 0.4f;       // Bullet ground body friction
     float restitution = 0.0f;           // Bullet soft contacts have none
     float contact_margin = 0.05f;       // Bullet collision margin
     float contact_compliance = 0.0f;    // Bullet kKHR/kSHR 0.8 over 4 iterations ~ hard

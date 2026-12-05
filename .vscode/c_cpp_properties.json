@@ -1,0 +1,35 @@
+{
+    "configurations": [
+        {
+            "name": "Win32 (MSVC)",
+            "includePath": [
+                "${workspaceFolder}/renderer/src/include",
+                "${workspaceFolder}/renderer/test-app/src",
+                "${workspaceFolder}/renderer/external/glad/include",
+                "${workspaceFolder}/Soft-body-simulation/include",
+                "${workspaceFolder}/Soft-body-simulation/interface",
+                "${workspaceFolder}/build/renderer/_deps/bullet3-src",
+                "${workspaceFolder}/build/renderer/_deps/bullet3-src/src",
+                "${workspaceFolder}/build/renderer/_deps/glfw-src/include",
+                "${workspaceFolder}/build/renderer/_deps/glm-src",
+                "${workspaceFolder}/build/renderer/_deps/spdlog-src/include",
+                "${workspaceFolder}/build/renderer/_deps/json-src/include",
+                "${workspaceFolder}/build/renderer/_deps/imgui-src",
+                "${workspaceFolder}/build/renderer/_deps/imgui-src/backends",
+                "${workspaceFolder}/build/renderer/_deps/stb-src",
+                "${workspaceFolder}/build/renderer/_deps/tinyddsloader-src",
+                "${workspaceFolder}/build/renderer/_deps/assimp-src/include",
+                "${workspaceFolder}/build/renderer/_deps/assimp-build/include"
+            ],
+            "defines": [
+                "NOMINMAX",
+                "IMGUI_IMPL_OPENGL_LOADER_GLAD",
+                "XPBD_ADAPTER_SOURCE_DLL=\"soft_body_xpbd_adapter.dll\""
+            ],
+            "cStandard": "c17",
+            "cppStandard": "c++20",
+            "intelliSenseMode": "windows-msvc-x64"
+        }
+    ],
+    "version": 4
+}
