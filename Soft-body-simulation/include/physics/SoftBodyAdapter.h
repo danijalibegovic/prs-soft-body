@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include "soft_body/xpbd_params.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -73,6 +75,24 @@ SoftRigidBody* softRigidBodyCreateSphere(SoftWorld* world,
                                          float mass);
 void softRigidBodyDestroy(SoftRigidBody* body);
 int softRigidBodyGetPosition(const SoftRigidBody* body, SoftVec3* out_position);
+
+/* Extended API (see soft_body/xpbd_params.h). softWorldStep(world, dt) runs
+ * settings.substeps XPBD substeps of dt / substeps each. */
+int softWorldSetSettings(SoftWorld* world, const SoftWorldSettings* settings);
+int softWorldGetSettings(const SoftWorld* world, SoftWorldSettings* out_settings);
+SoftBody* softBodyCreateSphereEx(SoftWorld* world, const SoftSphereDesc* desc);
+/* Bullet-style soft box: 12 faces, 18 edge links, no bending links. */
+SoftBody* softBodyCreateCubeEx(SoftWorld* world,
+                               SoftVec3 center,
+                               SoftVec3 half_extents,
+                               const SoftBodyParams* params);
+int softBodySetParams(SoftBody* body, const SoftBodyParams* params);
+int softBodyGetParams(const SoftBody* body, SoftBodyParams* out_params);
+/* Sum of 1/m over particles divided by count (for compliance tooltips). */
+float softBodyGetMeanInverseMass(const SoftBody* body);
+float softBodyGetRestVolume(const SoftBody* body);
+size_t softBodyGetEdgeConstraintCount(const SoftBody* body);
+size_t softBodyGetBendingConstraintCount(const SoftBody* body);
 
 size_t softBodyGetNodeCount(const SoftBody* body);
 size_t softBodyGetFaceCount(const SoftBody* body);

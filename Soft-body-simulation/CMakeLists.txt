@@ -45,6 +45,13 @@ set_target_properties(soft_body_xpbd PROPERTIES
 
 
 
+# C parameter structs shared by the XPBD adapter and runtime loaders
+# (separate include root: does not expose physics/SoftBodyAdapter.h).
+add_library(soft_body_xpbd_params INTERFACE)
+target_include_directories(soft_body_xpbd_params INTERFACE
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/interface>
+)
+
 # XPBD adapter kompatibilan s rendererom
 add_library(soft_body_xpbd_adapter SHARED
     src/xpbd_adapter.cpp
@@ -59,6 +66,7 @@ target_include_directories(soft_body_xpbd_adapter PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+target_link_libraries(soft_body_xpbd_adapter PUBLIC soft_body_xpbd_params)
 
 set_target_properties(soft_body_xpbd_adapter PROPERTIES
     CXX_EXTENSIONS OFF
@@ -126,6 +134,7 @@ if(SOFT_BODY_BUILD_BENCHMARK)
         soft_body_benchmark PRIVATE
         ${PROJECT_SOURCE_DIR}/include
     )
+    target_link_libraries(soft_body_benchmark PRIVATE soft_body_xpbd_params)
 
     set_target_properties(
         soft_body_benchmark PROPERTIES
@@ -282,6 +291,7 @@ if(TARGET xpbd_adapter_test)
     add_executable(xpbd_collision_test tests/xpbd_collision_test.cpp
         src/xpbd_adapter.cpp src/xpbd_solver.cpp)
     target_include_directories(xpbd_collision_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(xpbd_collision_test PRIVATE soft_body_xpbd_params)
     target_compile_features(xpbd_collision_test PRIVATE cxx_std_20)
     add_test(NAME xpbd_collision_test COMMAND xpbd_collision_test)
 endif()

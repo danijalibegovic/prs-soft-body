@@ -23,7 +23,9 @@ int main()
 
     SoftBody* sphere = softBodyCreateSphere(
         world,
-        SoftVec3{0.85f, 4.0f, 0.0f},
+        // Centre past the box edge (x = 1.0): with friction a ball whose centre is
+        // still over the top face correctly stays on the box.
+        SoftVec3{1.15f, 4.0f, 0.0f},
         0.5f,
         2,
         1.0f,
