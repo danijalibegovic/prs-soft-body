@@ -47,21 +47,53 @@ namespace
         return top;
     }
 
-    // Runs `frames` frames, calling `frame_step` once per 1/60 s frame.
-    template <typename FrameStep>
-    SoftBodyMetricsSummary Run(const StepFns& f, SoftWorld* world, SoftBody* ball,
-                               SoftBody* box, float mass, int frames,
-                               FrameStep frame_step, const std::string& out,
-                               double& ms_per_frame)
+    struct BodyTrace
     {
-        std::vector<SoftVec3> positions(f.nodes(ball));
-        std::vector<unsigned int> indices(f.faces(ball) * 3);
-        f.copy(ball, positions.data(), positions.size());
-        f.indices(ball, indices.data(), indices.size());
-        std::vector<SoftVec3> box_positions;
+        SoftBody* body = nullptr;
+        std::vector<SoftVec3> positions;
         SoftBodyMetricsRecorder recorder;
-        recorder.Begin(positions, indices, mass);
-        recorder.Record(0.0f, 0.0f, positions, BoxTop(f, box, box_positions));
+
+        void Begin(const StepFns& f, SoftBody* b, float mass)
+        {
+            body = b;
+            if (body == nullptr)
+                return;
+            positions.resize(f.nodes(body));
+            std::vector<unsigned int> indices(f.faces(body) * 3);
+            f.copy(body, positions.data(), positions.size());
+            f.indices(body, indices.data(), indices.size());
+            recorder.Begin(positions, indices, mass);
+        }
+
+        void Record(const StepFns& f, float time, float dt, float box_top)
+        {
+            if (body == nullptr)
+                return;
+            f.copy(body, positions.data(), positions.size());
+            recorder.Record(time, dt, positions, box_top);
+        }
+    };
+
+    struct RunResult
+    {
+        SoftBodyMetricsSummary ball;
+        SoftBodyLandingSummary box;
+    };
+
+    // Runs `frames` frames, calling `frame_step` once per 1/60 s frame. Either
+    // body may be null (box-only or ball-only runs).
+    template <typename FrameStep>
+    RunResult Run(const StepFns& f, SoftWorld* world, SoftBody* ball,
+                  SoftBody* box, float ball_mass, float box_mass, int frames,
+                  FrameStep frame_step, const std::string& out,
+                  const std::string& box_out, double& ms_per_frame)
+    {
+        std::vector<SoftVec3> box_scratch;
+        BodyTrace ball_trace, box_trace;
+        ball_trace.Begin(f, ball, ball_mass);
+        box_trace.Begin(f, box, box_mass);
+        ball_trace.Record(f, 0.0f, 0.0f, BoxTop(f, box, box_scratch));
+        box_trace.Record(f, 0.0f, 0.0f, 0.0f);
 
         constexpr float frame_dt = 1.0f / 60.0f;
         double total_ms = 0.0;
@@ -71,14 +103,34 @@ namespace
             frame_step(world);
             total_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
-            f.copy(ball, positions.data(), positions.size());
-            recorder.Record(frame * frame_dt, frame_dt, positions,
-                            BoxTop(f, box, box_positions));
+            ball_trace.Record(f, frame * frame_dt, frame_dt, BoxTop(f, box, box_scratch));
+            box_trace.Record(f, frame * frame_dt, frame_dt, 0.0f);
         }
         ms_per_frame = total_ms / frames;
-        if (!out.empty() && !recorder.WriteCsv(out))
+        if (ball != nullptr && !out.empty() && !ball_trace.recorder.WriteCsv(out))
             std::fprintf(stderr, "Could not write %s\n", out.c_str());
-        return recorder.Summarize();
+        if (box != nullptr && !box_out.empty() && !box_trace.recorder.WriteCsv(box_out))
+            std::fprintf(stderr, "Could not write %s\n", box_out.c_str());
+        RunResult result;
+        if (ball != nullptr)
+            result.ball = ball_trace.recorder.Summarize();
+        if (box != nullptr)
+            result.box = AnalyzeLanding(box_trace.recorder.Rows(),
+                                        box_trace.recorder.RestHeight());
+        return result;
+    }
+
+    void PrintBox(const char* name, const SoftBodyLandingSummary& s)
+    {
+        std::printf("%s box: landing=%.3f s  max_compression=%.1f%%  oscillations=%d "
+                    "(swings=%d)  settling=%.3f s after landing\n",
+                    name, s.landing_time, 100.0f * s.max_compression, s.oscillations,
+                    s.swings, s.settling_time);
+        std::printf("  final_height=%.3f of rest  final_max_speed=%.4f m/s  min_bottom_y=%.4f\n",
+                    s.final_height_ratio, s.final_max_speed, s.min_bottom_y);
+        std::printf("  shape: peak_strain=%.1f%%  peaks=%d  settling=%.3f s  final=%.2f%%\n",
+                    100.0f * s.peak_shape_error, s.shape_peaks, s.shape_settling_time,
+                    100.0f * s.final_shape_error);
     }
 
     void Print(const char* name, const SoftBodyMetricsSummary& s, size_t nodes,
@@ -134,23 +186,31 @@ int main(int argc, char** argv)
         ? static_cast<float>(std::atof(Arg(argc, argv, "--seconds"))) : 5.0f;
     const int frames = static_cast<int>(seconds * 60.0f + 0.5f);
     const std::string out = Arg(argc, argv, "--out") ? Arg(argc, argv, "--out") : "";
+    const std::string box_out = Arg(argc, argv, "--box-out") ? Arg(argc, argv, "--box-out") : "";
+    // --no-box / --no-ball: diagnostic runs of one body alone ("--no-ball 1").
+    const bool no_box = Arg(argc, argv, "--no-box") != nullptr;
+    const bool no_ball = Arg(argc, argv, "--no-ball") != nullptr;
     double ms = 0.0;
 
     if (mode == "bullet")
     {
         // == BulletSoftBodyScene::ResetSimulation ==
         SoftWorld* world = softWorldCreate({0.0f, -9.81f, 0.0f});
-        // --no-box: diagnostic run of the ball alone.
-        SoftBody* cube = Arg(argc, argv, "--no-box")
+        SoftBody* cube = no_box
             ? nullptr
             : softBodyCreateCube(world, {0.0f, 4.0f, 0.0f}, {1.25f, 1.25f, 1.25f}, 4.0f);
-        SoftBody* ball = softBodyCreateSphere(world, {0.0f, 7.5f, 0.0f}, 1.75f, 256, 0.6f);
+        SoftBody* ball = no_ball
+            ? nullptr
+            : softBodyCreateSphere(world, {0.0f, 7.5f, 0.0f}, 1.75f, 256, 0.6f);
         const StepFns f{softWorldStep, softBodyCopyNodePositions, softBodyGetNodeCount,
                         softBodyGetFaceCount, softBodyCopyIndices};
-        const auto summary = Run(f, world, ball, cube, 0.6f, frames,
-                                 [](SoftWorld* w) { softWorldStep(w, 1.0f / 60.0f); },
-                                 out, ms);
-        Print("bullet", summary, softBodyGetNodeCount(ball), ms);
+        const auto result = Run(f, world, ball, cube, 0.6f, 4.0f, frames,
+                                [](SoftWorld* w) { softWorldStep(w, 1.0f / 60.0f); },
+                                out, box_out, ms);
+        if (ball != nullptr)
+            Print("bullet", result.ball, softBodyGetNodeCount(ball), ms);
+        if (cube != nullptr)
+            PrintBox("bullet", result.box);
         softWorldDestroy(world);
         return 0;
     }
@@ -183,13 +243,14 @@ int main(int argc, char** argv)
         if (cube == nullptr || ball == nullptr)
             return 1;
         const auto step = api.softWorldStep;
-        const auto summary = Run(f, world, ball, cube, 0.6f, frames,
-                                 [step](SoftWorld* w) {
-                                     step(w, 1.0f / 120.0f);
-                                     step(w, 1.0f / 120.0f);
-                                 },
-                                 out, ms);
-        Print("xpbd-legacy", summary, api.softBodyGetNodeCount(ball), ms);
+        const auto result = Run(f, world, ball, cube, 0.6f, 4.0f, frames,
+                                [step](SoftWorld* w) {
+                                    step(w, 1.0f / 120.0f);
+                                    step(w, 1.0f / 120.0f);
+                                },
+                                out, box_out, ms);
+        Print("xpbd-legacy", result.ball, api.softBodyGetNodeCount(ball), ms);
+        PrintBox("xpbd-legacy", result.box);
         api.softWorldDestroy(world);
         return 0;
     }
@@ -224,29 +285,34 @@ int main(int argc, char** argv)
     const SoftWorldSettings settings = ToWorldSettings(p);
     api.softWorldSetSettings(world, &settings);
     const SoftBodyParams box_params = ToBoxBodyParams(p);
-    SoftBody* cube = api.softBodyCreateCubeEx(
+    SoftBody* cube = no_box ? nullptr : api.softBodyCreateCubeEx(
         world,
         {xpbd_scene::kBoxCenter[0], xpbd_scene::kBoxCenter[1], xpbd_scene::kBoxCenter[2]},
         {xpbd_scene::kBoxHalfExtent, xpbd_scene::kBoxHalfExtent, xpbd_scene::kBoxHalfExtent},
         &box_params);
     const SoftSphereDesc desc = ToBallDesc(p);
-    SoftBody* ball = api.softBodyCreateSphereEx(world, &desc);
-    if (cube == nullptr || ball == nullptr)
+    SoftBody* ball = no_ball ? nullptr : api.softBodyCreateSphereEx(world, &desc);
+    if ((cube == nullptr && !no_box) || (ball == nullptr && !no_ball))
     {
         std::fprintf(stderr, "body creation failed\n");
         return 1;
     }
-    std::printf("xpbd config: substeps=%d iters=%d edge=%.3e bend=%.3e pressure=%.1f "
-                "bending=%d volume=%d margin=%.3f links=%zu bending_links=%zu\n",
-                p.substeps, p.solver_iterations, p.edge_compliance, p.bending_compliance,
-                p.pressure, p.enable_bending, p.enable_volume, p.contact_margin,
-                api.softBodyGetEdgeConstraintCount(ball),
-                api.softBodyGetBendingConstraintCount(ball));
+    if (ball != nullptr)
+        std::printf("xpbd config: substeps=%d iters=%d edge=%.3e bend=%.3e pressure=%.1f "
+                    "bending=%d volume=%d margin=%.3f links=%zu bending_links=%zu\n",
+                    p.substeps, p.solver_iterations, p.edge_compliance, p.bending_compliance,
+                    p.pressure, p.enable_bending, p.enable_volume, p.contact_margin,
+                    api.softBodyGetEdgeConstraintCount(ball),
+                    api.softBodyGetBendingConstraintCount(ball));
     const auto step = api.softWorldStep;
     const float frame_dt = p.frame_timestep;
-    const auto summary = Run(f, world, ball, cube, p.total_mass, frames,
-                             [step, frame_dt](SoftWorld* w) { step(w, frame_dt); }, out, ms);
-    Print("xpbd", summary, api.softBodyGetNodeCount(ball), ms);
+    const auto result = Run(f, world, ball, cube, p.total_mass, xpbd_scene::kBoxMass, frames,
+                            [step, frame_dt](SoftWorld* w) { step(w, frame_dt); },
+                            out, box_out, ms);
+    if (ball != nullptr)
+        Print("xpbd", result.ball, api.softBodyGetNodeCount(ball), ms);
+    if (cube != nullptr)
+        PrintBox("xpbd", result.box);
     api.softWorldDestroy(world);
     return 0;
 }

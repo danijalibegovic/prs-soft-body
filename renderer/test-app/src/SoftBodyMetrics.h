@@ -23,6 +23,9 @@ struct SoftBodyMetricsRow
     float avg_speed = 0.0f;
     float kinetic_energy = 0.0f;
     float box_top_y = 0.0f;   // highest node of the box the ball lands on
+    // Rotation-invariant deformation: RMS relative change of all node-pair
+    // distances vs. the rest state. Only for small meshes (the 8-node box).
+    float shape_error = 0.0f;
 };
 
 struct SoftBodyMetricsSummary
@@ -66,6 +69,9 @@ public:
             max_y = std::max(max_y, p.y);
         }
         m_restHeight = max_y - min_y;
+        m_restPairs.clear();
+        if (positions.size() <= kMaxShapeNodes)
+            m_restPairs = PairDistances(m_previous);
         m_rows.clear();
     }
 
@@ -116,6 +122,19 @@ public:
         row.max_speed = max_speed;
         row.avg_speed = static_cast<float>(speed_sum / n);
         row.kinetic_energy = static_cast<float>(0.5 * m_nodeMass * speed_sq_sum);
+        if (!m_restPairs.empty() && current.size() == m_previous.size())
+        {
+            const std::vector<double> pairs = PairDistances(current);
+            double sum = 0.0;
+            for (size_t k = 0; k < pairs.size(); ++k)
+            {
+                const double strain = m_restPairs[k] > 1e-9
+                    ? (pairs[k] - m_restPairs[k]) / m_restPairs[k]
+                    : 0.0;
+                sum += strain * strain;
+            }
+            row.shape_error = static_cast<float>(std::sqrt(sum / pairs.size()));
+        }
         m_previous = std::move(current);
         m_rows.push_back(row);
         return m_rows.back();
@@ -164,18 +183,22 @@ public:
             return false;
         std::fprintf(file,
                      "time,com_y,bbox_min_y,bbox_max_y,bbox_width_x,bbox_width_z,"
-                     "volume_ratio,max_speed,avg_speed,kinetic_energy,box_top_y\n");
+                     "volume_ratio,max_speed,avg_speed,kinetic_energy,box_top_y,"
+                     "bbox_height,shape_error\n");
         for (const auto& r : m_rows)
-            std::fprintf(file, "%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.6f,%.5f\n",
+            std::fprintf(file,
+                         "%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.6f,%.5f,%.5f,%.6f\n",
                          r.time, r.com_y, r.bbox_min_y, r.bbox_max_y, r.bbox_width_x,
                          r.bbox_width_z, r.volume_ratio, r.max_speed, r.avg_speed,
-                         r.kinetic_energy, r.box_top_y);
+                         r.kinetic_energy, r.box_top_y, r.bbox_max_y - r.bbox_min_y,
+                         r.shape_error);
         std::fclose(file);
         return true;
     }
 
     const std::vector<SoftBodyMetricsRow>& Rows() const { return m_rows; }
     bool Empty() const { return m_rows.empty(); }
+    float RestHeight() const { return m_restHeight; }
 
 private:
     double Volume(const std::vector<float>& xyz) const
@@ -193,10 +216,125 @@ private:
         return volume / 6.0;
     }
 
+    static constexpr size_t kMaxShapeNodes = 64;
+
+    static std::vector<double> PairDistances(const std::vector<float>& xyz)
+    {
+        const size_t n = xyz.size() / 3;
+        std::vector<double> d;
+        d.reserve(n * (n - 1) / 2);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = i + 1; j < n; ++j)
+            {
+                const double dx = xyz[i * 3] - xyz[j * 3];
+                const double dy = xyz[i * 3 + 1] - xyz[j * 3 + 1];
+                const double dz = xyz[i * 3 + 2] - xyz[j * 3 + 2];
+                d.push_back(std::sqrt(dx * dx + dy * dy + dz * dz));
+            }
+        return d;
+    }
+
     std::vector<unsigned int> m_indices;
+    std::vector<double> m_restPairs;
     std::vector<float> m_previous;
     std::vector<SoftBodyMetricsRow> m_rows;
     double m_restVolume = 0.0;
     float m_restHeight = 1.0f;
     float m_nodeMass = 0.0f;
 };
+
+/// Landing analysis of a body that drops onto the ground (y = 0), based on its
+/// bounding-box height relative to the rest height.
+struct SoftBodyLandingSummary
+{
+    float landing_time = -1.0f;     // first sample within ground_gap of the lowest bottom
+    float max_compression = 0.0f;   // 1 - min height / rest height, after landing
+    int swings = 0;                 // height crossings through the band around the final height
+    int oscillations = 0;           // (swings + 1) / 2
+    float settling_time = -1.0f;    // after landing: height stays inside the band
+    float final_height_ratio = 1.0f;
+    float final_max_speed = 0.0f;   // jitter / drift indicator at the end of the run
+    float min_bottom_y = 0.0f;      // < contact margin means ground penetration
+    // Rotation-invariant deformation (rows' shape_error), after landing.
+    float peak_shape_error = 0.0f;
+    int shape_peaks = 0;            // local maxima of shape_error above the final value + band
+    float shape_settling_time = -1.0f;
+    float final_shape_error = 0.0f;
+};
+
+/// `band` is the fraction of the rest height counted as a visible oscillation
+/// (default 1 %). Landing is detected relative to the lowest bottom of the run,
+/// so backends with different ground margins compare fairly.
+inline SoftBodyLandingSummary AnalyzeLanding(const std::vector<SoftBodyMetricsRow>& rows,
+                                             float rest_height,
+                                             float ground_gap = 0.05f,
+                                             float band = 0.01f)
+{
+    SoftBodyLandingSummary s;
+    if (rows.empty() || rest_height <= 0.0f)
+        return s;
+    s.min_bottom_y = std::numeric_limits<float>::max();
+    for (const auto& r : rows)
+        s.min_bottom_y = std::min(s.min_bottom_y, r.bbox_min_y);
+    size_t land = rows.size();
+    for (size_t i = 0; i < rows.size() && land == rows.size(); ++i)
+    {
+        if (rows[i].bbox_min_y <= s.min_bottom_y + ground_gap)
+            land = i;
+    }
+    const auto ratio = [&](size_t i)
+    { return (rows[i].bbox_max_y - rows[i].bbox_min_y) / rest_height; };
+    s.final_height_ratio = ratio(rows.size() - 1);
+    s.final_max_speed = rows.back().max_speed;
+    if (land == rows.size())
+        return s;
+    s.landing_time = rows[land].time;
+
+    // Count swings: sign changes of (height - final) that leave the band
+    // (hysteresis), two swings = one oscillation.
+    int sign = 0;
+    int swings = 0;
+    float min_ratio = 1.0f;
+    size_t last_out = land;
+    for (size_t i = land; i < rows.size(); ++i)
+    {
+        const float r = ratio(i);
+        min_ratio = std::min(min_ratio, r);
+        const float d = r - s.final_height_ratio;
+        if (std::abs(d) > band)
+            last_out = i;
+        if (d > band && sign <= 0)
+        {
+            swings += sign < 0 ? 1 : 0;
+            sign = 1;
+        }
+        else if (d < -band && sign >= 0)
+        {
+            swings += sign > 0 ? 1 : 0;
+            sign = -1;
+        }
+    }
+    s.max_compression = 1.0f - min_ratio;
+    s.swings = swings;
+    s.oscillations = (swings + 1) / 2;
+    s.settling_time = last_out + 1 < rows.size()
+        ? rows[last_out + 1].time - s.landing_time
+        : -1.0f;
+
+    s.final_shape_error = rows.back().shape_error;
+    size_t shape_out = land;
+    for (size_t i = land; i < rows.size(); ++i)
+    {
+        const float e = rows[i].shape_error;
+        s.peak_shape_error = std::max(s.peak_shape_error, e);
+        if (e - s.final_shape_error > band)
+            shape_out = i;
+        if (i > land && i + 1 < rows.size() && e > rows[i - 1].shape_error &&
+            e >= rows[i + 1].shape_error && e - s.final_shape_error > band)
+            ++s.shape_peaks;
+    }
+    s.shape_settling_time = shape_out + 1 < rows.size()
+        ? rows[shape_out + 1].time - s.landing_time
+        : -1.0f;
+    return s;
+}
