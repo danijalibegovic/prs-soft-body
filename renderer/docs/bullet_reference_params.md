@@ -97,3 +97,79 @@ the frame is split into substeps.
 | Shader | `basic.vert/frag` | `xpbd_ball.vert/frag` |
 | Normals | **flat**, computed per pixel from `cross(dFdx(p), dFdy(p))` | smooth, area-weighted vertex normals on the CPU |
 | Lighting | same light (3.5, 8, 5), same attenuation and ambient 0.16 | same |
+
+## New XPBD defaults (`BulletPreset()` in `renderer/test-app/src/XpbdSceneConfig.h`)
+
+| Parameter | Bullet value | Old XPBD default | New XPBD default |
+|---|---|---|---|
+| Mesh | CreateEllipsoid res 256 (259 nodes, 514 faces) | icosphere f = 7 (492 / 980) | same Hammersley points + convex hull (259 / 514) |
+| Gravity | -9.81 | -9.81 | -9.81 |
+| Total mass / distribution | 0.6, from faces | 0.6, area-weighted | 0.6, from faces (Bullet formula) |
+| Frame step | 1/60 s | 1/120 s, up to 8 per frame | 1/60 s, up to 4 per frame, excess dropped |
+| Substeps x iterations | 1 x 4 (piterations) | 1 x 12 | 5 x 1 |
+| Edge links | kLST 0.1 | compliance 1e-7 | compliance 0.4575 (kLST mapping, no fudge factor) |
+| Bending | distance-2 links, kLST 0.1 | opposite-vertex links, 2e-5 | distance-2 links (1602), compliance 0.4575 |
+| Pressure | kPR 35 | - | 35 (same force formula) |
+| Volume constraint | none (kVC 0) | on, 1e-8 | off (toggle, 1e-6 when enabled) |
+| Damping | kDP 0.001 | 0.004 per step | 0.005 per 1/60 s (see below) |
+| Friction | kDF 1.0 x ground 0.8; soft-soft max(kDF) = 1 | velocity scaling 0.35 | 1.0 x ground 0.8; soft-soft max = 1 |
+| Restitution | none | 0.12 | 0 |
+| Margin | 0.05 per body | soft-soft 0.02 | 0.05 per body (0.1 soft-soft) |
+| Contact hardness | kKHR / kSHR 0.8 over 4 iterations (~hard) | hard clamp | compliance 0 (hard) |
+| Box | soft hull: 18 links kLST 0.08, kPR 12, mass 4 | 28 all-pair links, 1e-5 | 18 links, compliance 2.81e-3 (mapping), pressure 12, mass 4 |
+| Shading | flat (dFdx/dFdy) | smooth | flat (toggle) |
+
+Damping is the only fitted value. With XPBD substeps the solve has less
+numerical dissipation than Bullet's 4-iteration position solve, so with
+kDP = 0.001 the ball bounced higher (apex 5.45 vs 4.93). A grid over
+substeps {5, 8, 10}, friction {1, 1.5, 2}, damping {0.001 .. 0.01} and edge
+compliance {0.65x, 1x, 1.4x} picked 5 substeps, damping 0.005, friction 1
+and the plain mapping.
+
+## Measured comparison (softbody-compare, 5 s from the same start state)
+
+| Metric | Bullet | Old XPBD | New XPBD |
+|---|---|---|---|
+| First contact with the box | 0.833 s | 0.850 s | 0.833 s |
+| Max compression on impact (bbox height / rest) | 0.707 | 0.871 | 0.687 |
+| Width at max compression | 4.01 | 3.54 | 4.03 |
+| Volume ratio at max compression | 0.845 | 0.986 | 0.848 |
+| Bounce apex (COM y, 1.2-2.5 s) | 4.93 | 4.60 | 4.85 |
+| Volume ratio in free fall (pressure inflation) | 1.136 | 1.000 | 1.110 |
+| Lowest node over the run | -10.6 (falls through floor) | 2.50 (never leaves box) | 0.048 (= margin) |
+| Physics cost per 1/60 s frame, Release | 0.34 ms | 2.47 ms | 0.47 ms |
+| Physics cost per 1/60 s frame, Debug | 1.96 ms | ~9 ms per 1/120 step | 2.51 ms |
+
+### Bullet reference caveats
+
+- **The Bullet ball never comes to rest.** Alone on the ground it keeps
+  bouncing (COM 1.25 - 2.84 m at 4 - 5 s): its pressure-driven soft contacts
+  lose almost no energy. A final rest shape / settling time does not exist.
+- **In the scene it falls through the floor.** After draping over the box
+  (about 1 - 3 s) the box corners poke through the ball (VF_SS only tests
+  nodes against faces) and from about 3.5 s the ball sinks through the
+  ground plane (COM -8.8 at 5 s). Visible in the app as the ball
+  disappearing. Likely cause: Bullet's `btSparseSdf::DistanceToShape`
+  returns 0 for non-convex shapes and the ground is a `btStaticPlaneShape`.
+- Therefore the useful comparison window is 0 - 2.5 s. After that both
+  simulations are chaotic (a ball balanced on a box slides off one side).
+
+### Remaining differences and likely causes
+
+- Free-fall inflation 1.110 vs 1.136: XPBD's converged links are a bit
+  stiffer than Bullet's 4-iteration Gauss-Seidel sweep over the whole mesh.
+- XPBD box leans more on impact than Bullet's box (shear of the 18-link box
+  under the ball's sticky friction).
+- Slide-off direction/time after 2.5 s differs from run to run of parameters
+  (symmetry breaking); the Bullet ball stays on the box slightly longer.
+
+## Reproducing
+
+```
+cmake --build build/renderer --config Release --target SoftBodyCompare
+build/renderer/softbody-compare/Release/SoftBodyCompare.exe bullet --out bullet.csv
+build/renderer/softbody-compare/Release/SoftBodyCompare.exe xpbd --out xpbd.csv [--substeps 8 --damping 0.003 ...]
+```
+
+In the app: Physics panel -> Debug metrics -> Record CSV, or start the app
+with `XPBD_METRICS_CSV=<path>`; both reset the scene and save 5 s of data.
