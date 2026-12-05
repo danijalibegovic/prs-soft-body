@@ -14,6 +14,8 @@ struct DistanceConstraint {
     double rest_length;
     double compliance = 0.0;
     double lambda = 0.0;
+    // XPBD constraint damping (Macklin et al. 2016): gamma = compliance * damping / dt.
+    double damping = 0.0;
 };
 
 
@@ -35,6 +37,10 @@ struct SurfaceVolumeConstraint {
     double rest_volume = 0.0;
     double compliance = 0.0;
     double lambda = 0.0;
+    // XPBD constraint damping (Macklin et al. 2016): gamma = compliance * damping / dt.
+    double damping = 0.0;
+    // Target volume = rest_scale * rest_volume (pressure-like inflation, 1 = rest).
+    double rest_scale = 1.0;
 };
 
 

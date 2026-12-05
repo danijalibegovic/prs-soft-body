@@ -36,10 +36,28 @@ namespace xpbd_scene
                    : 10 * resolution * resolution + 2;
     }
 
+    /// Same mapping with an arbitrary step (e.g. the XPBD substep dt).
+    inline float BulletLinkComplianceAt(double klst, int iterations, double w, double dt)
+    {
+        const double beta = 1.0 - std::pow(1.0 - klst, iterations);
+        return static_cast<float>(dt * dt * w * (1.0 - beta) / beta);
+    }
+
+    /// Per-substep velocity damping equivalent to `per_frame` applied once per
+    /// 1/60 s frame: (1 - d_sub)^substeps = 1 - per_frame.
+    inline float PerSubstepDamping(double per_frame, int substeps)
+    {
+        return static_cast<float>(1.0 - std::pow(1.0 - per_frame, 1.0 / substeps));
+    }
+
     // Optional correction on top of the isolated-link mapping. A sweep with
     // softbody-compare (0.65x .. 1.4x) fitted best at 1.0, so the plain
     // mapping is used (see docs/bullet_reference_params.md).
     constexpr float kBallComplianceScale = 1.0f;
+    constexpr int kDefaultSubsteps = 5;
+    // Box links: Bullet kLST 0.08 with 4 piterations, two corner nodes of mean
+    // mass kBoxMass / 8 -> w = 2 * 8 / kBoxMass.
+    constexpr double kBoxLinkW = 2.0 * 8.0 / kBoxMass;
 }
 
 struct XpbdBallParams
@@ -56,17 +74,22 @@ struct XpbdBallParams
     bool enable_bending = true;         // Bullet generateBendingConstraints(2)
     bool enable_volume = false;         // Bullet has no volume constraint (kVC = 0)
 
-    // Solver.
-    int substeps = 5;                   // per 1/60 s frame (calibrated)
+    // Solver (substeps, step and ground friction are world settings shared by both bodies).
+    int substeps = xpbd_scene::kDefaultSubsteps; // per 1/60 s frame (calibrated)
     int solver_iterations = 1;          // per substep
     float frame_timestep = 1.0f / 60.0f;
     int max_frame_steps = 4;            // frames simulated per rendered frame, rest dropped
 
+    // Damping (0 = off; the calibrated ball uses only global velocity damping).
+    float constraint_damping = 0.0f;    // Macklin 2016 beta on links + volume
+    float shape_damping = 0.0f;         // Mueller rigid-mode damping per substep
+
     // Material / contacts.
     float total_mass = 0.6f;
     // Bullet kDP is 0.001; XPBD with substeps has less numerical dissipation
-    // than Bullet's 4-iteration solve, 0.005 matches its bounce height.
-    float damping = 0.005f;             // per 1/60 s
+    // than Bullet's 4-iteration solve, 0.005 per 1/60 s matches its bounce
+    // height. Applied once per substep: set by BulletPreset() from 0.005/frame.
+    float damping = 0.0f;               // per substep
     float friction = 1.0f;              // Bullet kDF
     float ground_friction = 0.8f;       // Bullet ground body friction
     float restitution = 0.0f;           // Bullet soft contacts have none
@@ -87,6 +110,8 @@ inline XpbdBallParams BulletPreset()
     p.edge_compliance = xpbd_scene::kBallComplianceScale *
                         xpbd_scene::BulletLinkCompliance(0.1, 4, link_w);
     p.bending_compliance = p.edge_compliance;
+    // 0.005 per 1/60 s frame, applied per substep (same total damping).
+    p.damping = xpbd_scene::PerSubstepDamping(0.005, p.substeps);
     return p;
 }
 
@@ -106,6 +131,9 @@ inline SoftBodyParams ToBallBodyParams(const XpbdBallParams& p)
     out.solver_iterations = p.solver_iterations;
     out.enable_bending = p.enable_bending ? 1 : 0;
     out.enable_volume = p.enable_volume ? 1 : 0;
+    out.constraint_damping = p.constraint_damping;
+    out.shape_damping = p.shape_damping;
+    out.volume_rest_scale = 1.0f;
     return out;
 }
 
@@ -122,26 +150,79 @@ inline SoftSphereDesc ToBallDesc(const XpbdBallParams& p)
     return desc;
 }
 
-/// Bullet box: CreateFromConvexHull, mass 4, kLST 0.08, piterations 4, kPR 12,
-/// kDP 0.001, kDF 1, margin 0.05, no bending links. Shares the ball's solver
-/// iterations and contact compliance.
-inline SoftBodyParams ToBoxBodyParams(const XpbdBallParams& p)
+/// Box (8-node soft hull: 12 triangles, 18 edge links = 12 box edges + 6 face
+/// diagonals, 1 global volume constraint). Reference: Bullet CreateFromConvexHull,
+/// mass 4, kLST 0.08, piterations 4, viterations 2, kPR 12, kDP 0.001, kDF 1,
+/// margin 0.05. Defaults below are tuned with softbody-compare against the
+/// Bullet box (docs/bullet_reference_params.md, "Box tuning").
+struct XpbdBoxParams
+{
+    float total_mass = xpbd_scene::kBoxMass;
+    int solver_iterations = 1;          // per substep (world substeps are shared)
+
+    // Links. Higher compliance = softer. The kLST 0.08 mapping gives 2.81e-3 at
+    // the 1/60 s frame dt (Bullet-like strain) and 1.12e-4 at the 1/300 s
+    // substep dt (nearly rigid); half the frame mapping is slightly firmer than Bullet.
+    float edge_compliance = 1.4e-3f;
+
+    // Volume / pressure.
+    bool enable_volume = true;          // XPBD equivalent of Bullet's kPR inflation
+    float volume_compliance = 1e-6f;    // m^3/N; anything <= 1e-4 is effectively incompressible
+    float volume_rest_scale = 1.0f;     // "pressure factor": target = scale * rest volume
+    float pressure = 0.0f;              // Bullet kPR force; the volume constraint replaces it
+
+    // Damping.
+    float constraint_damping = 5.0f;    // Macklin 2016 beta on links + volume (the main fix)
+    float shape_damping = 0.0f;         // Mueller rigid-mode damping per substep (alternative)
+    float damping = 0.0002f;            // global v *= (1 - d) per substep (= Bullet kDP 0.001/frame)
+
+    // Contacts.
+    float friction = 1.0f;              // Bullet kDF
+    float restitution = 0.0f;
+    float contact_margin = 0.05f;       // Bullet collision margin
+    float contact_compliance = 0.0f;    // hard
+};
+
+/// Box tuned to look like the Bullet box (scene default).
+inline XpbdBoxParams BoxPreset()
+{
+    return XpbdBoxParams{};
+}
+
+/// Previous box setup (before the box got its own parameters): kLST mapped at
+/// the 1/60 s frame dt, kPR 12 force, no volume constraint, no constraint damping.
+inline XpbdBoxParams LegacyBoxPreset()
+{
+    XpbdBoxParams p;
+    p.edge_compliance = xpbd_scene::BulletLinkCompliance(0.08, 4, xpbd_scene::kBoxLinkW);
+    p.enable_volume = false;
+    p.volume_compliance = 0.0f;
+    p.pressure = 12.0f;
+    p.constraint_damping = 0.0f;
+    p.shape_damping = 0.0f;
+    p.damping = xpbd_scene::PerSubstepDamping(0.001, xpbd_scene::kDefaultSubsteps);
+    return p;
+}
+
+inline SoftBodyParams ToBoxBodyParams(const XpbdBoxParams& p)
 {
     SoftBodyParams out{};
-    out.total_mass = xpbd_scene::kBoxMass;
-    const double link_w = 2.0 * 8.0 / xpbd_scene::kBoxMass;
-    out.edge_compliance = xpbd_scene::BulletLinkCompliance(0.08, 4, link_w);
-    out.bending_compliance = out.edge_compliance;
-    out.volume_compliance = 0.0f;
-    out.pressure = 12.0f;
-    out.damping = 0.001f;
-    out.friction = 1.0f;
-    out.restitution = 0.0f;
-    out.contact_margin = 0.05f;
+    out.total_mass = p.total_mass;
+    out.edge_compliance = p.edge_compliance;
+    out.bending_compliance = p.edge_compliance; // the box has no bending links
+    out.volume_compliance = p.volume_compliance;
+    out.pressure = p.pressure;
+    out.damping = p.damping;
+    out.friction = p.friction;
+    out.restitution = p.restitution;
+    out.contact_margin = p.contact_margin;
     out.contact_compliance = p.contact_compliance;
     out.solver_iterations = p.solver_iterations;
     out.enable_bending = 0;
-    out.enable_volume = 0;
+    out.enable_volume = p.enable_volume ? 1 : 0;
+    out.constraint_damping = p.constraint_damping;
+    out.shape_damping = p.shape_damping;
+    out.volume_rest_scale = p.volume_rest_scale;
     return out;
 }
 

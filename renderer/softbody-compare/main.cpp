@@ -9,7 +9,12 @@
 // Overrides for xpbd: --substeps N --iters N --edge C --bend C --volume-compliance C
 //   --pressure P --volume 0|1 --bending 0|1 --margin M --contact-compliance C
 //   --friction F --ground-friction F --damping D --restitution E --mass M
-//   --mesh ico:<freq>|bullet:<res>
+//   --mesh ico:<freq>|bullet:<res> --ball-cdamp B --ball-shape-damp K
+// Box (xpbd): --box-preset default|legacy --box-edge C --box-volume 0|1
+//   --box-volume-compliance C --box-pressure-factor S --box-kpr P --box-cdamp B
+//   --box-shape-damp K --box-damping D --box-iters N --box-friction F
+//   --box-restitution E --box-mass M
+// Diagnostics: --no-ball 1 / --no-box 1, --box-out <csv> (box metrics).
 
 #include "SoftBodyMetrics.h"
 #include "XpbdSceneConfig.h"
@@ -216,7 +221,7 @@ int main(int argc, char** argv)
     }
 
     XpbdSoftBodyApi api;
-    if (mode == "legacy")
+    if (mode == "legacy" || (mode == "xpbd" && Arg(argc, argv, "--dll") != nullptr))
     {
         const char* dll = Arg(argc, argv, "--dll");
         if (dll == nullptr)
@@ -281,10 +286,30 @@ int main(int argc, char** argv)
             p.mesh_resolution = std::atoi(m.c_str() + colon + 1);
     }
 
+    Override(argc, argv, "--ball-cdamp", p.constraint_damping);
+    Override(argc, argv, "--ball-shape-damp", p.shape_damping);
+
+    XpbdBoxParams b = BoxPreset();
+    if (const char* preset = Arg(argc, argv, "--box-preset"))
+        if (std::strcmp(preset, "legacy") == 0)
+            b = LegacyBoxPreset();
+    Override(argc, argv, "--box-edge", b.edge_compliance);
+    Override(argc, argv, "--box-volume", b.enable_volume);
+    Override(argc, argv, "--box-volume-compliance", b.volume_compliance);
+    Override(argc, argv, "--box-pressure-factor", b.volume_rest_scale);
+    Override(argc, argv, "--box-kpr", b.pressure);
+    Override(argc, argv, "--box-cdamp", b.constraint_damping);
+    Override(argc, argv, "--box-shape-damp", b.shape_damping);
+    Override(argc, argv, "--box-damping", b.damping);
+    Override(argc, argv, "--box-iters", b.solver_iterations);
+    Override(argc, argv, "--box-friction", b.friction);
+    Override(argc, argv, "--box-restitution", b.restitution);
+    Override(argc, argv, "--box-mass", b.total_mass);
+
     SoftWorld* world = api.softWorldCreate({0.0f, xpbd_scene::kGravityY, 0.0f});
     const SoftWorldSettings settings = ToWorldSettings(p);
     api.softWorldSetSettings(world, &settings);
-    const SoftBodyParams box_params = ToBoxBodyParams(p);
+    const SoftBodyParams box_params = ToBoxBodyParams(b);
     SoftBody* cube = no_box ? nullptr : api.softBodyCreateCubeEx(
         world,
         {xpbd_scene::kBoxCenter[0], xpbd_scene::kBoxCenter[1], xpbd_scene::kBoxCenter[2]},
@@ -306,7 +331,13 @@ int main(int argc, char** argv)
                     api.softBodyGetBendingConstraintCount(ball));
     const auto step = api.softWorldStep;
     const float frame_dt = p.frame_timestep;
-    const auto result = Run(f, world, ball, cube, p.total_mass, xpbd_scene::kBoxMass, frames,
+    if (cube != nullptr)
+        std::printf("box config: edge=%.3e volume=%d vol_compliance=%.3e pressure_factor=%.3f "
+                    "kPR=%.1f cdamp=%.3g shape_damp=%.3g damping=%.2e iters=%d\n",
+                    b.edge_compliance, b.enable_volume, b.volume_compliance,
+                    b.volume_rest_scale, b.pressure, b.constraint_damping, b.shape_damping,
+                    b.damping, b.solver_iterations);
+    const auto result = Run(f, world, ball, cube, p.total_mass, b.total_mass, frames,
                             [step, frame_dt](SoftWorld* w) { step(w, frame_dt); },
                             out, box_out, ms);
     if (ball != nullptr)

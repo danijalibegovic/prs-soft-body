@@ -63,6 +63,7 @@ private:
     SoftBody* m_ball = nullptr;
 
     XpbdBallParams m_ballParams = BulletPreset();
+    XpbdBoxParams m_boxParams = BoxPreset();
     // Mesh settings of the ball that currently exists (UI edits need a reset).
     int m_activeMeshType = 0;
     int m_activeMeshResolution = 0;

@@ -24,7 +24,8 @@
 //   3. `iterations` passes: contacts first, then edge/bending links, then volume
 //      (same order as Bullet's Positions solver preset)
 //   4. v = (x - x_prev) / h, velocity-level friction and restitution (Mueller et al.)
-//   5. damping v *= (1 - kDP)^(h * 60), so kDP keeps Bullet's per-1/60 s meaning.
+//   5. optional rigid-mode shape damping, then global damping v *= (1 - kDP) once
+//      per substep. Links and volume can also carry XPBD constraint damping.
 
 using soft_body::Vec3;
 
@@ -68,6 +69,9 @@ SoftBodyParams defaultParams() {
     p.solver_iterations = 10;
     p.enable_bending = 1;
     p.enable_volume = 0;
+    p.constraint_damping = 0.0f;
+    p.shape_damping = 0.0f;
+    p.volume_rest_scale = 1.0f;
     return p;
 }
 
@@ -75,7 +79,7 @@ bool validParams(const SoftBodyParams& p) {
     const float values[] = {
         p.total_mass, p.edge_compliance, p.bending_compliance, p.volume_compliance,
         p.pressure, p.damping, p.friction, p.restitution, p.contact_margin,
-        p.contact_compliance
+        p.contact_compliance, p.constraint_damping, p.shape_damping, p.volume_rest_scale
     };
     for (const float v : values) {
         if (!std::isfinite(v))
@@ -91,6 +95,9 @@ bool validParams(const SoftBodyParams& p) {
            p.restitution >= 0.0f && p.restitution <= 1.0f &&
            p.contact_margin >= 0.0f && p.contact_margin <= 1.0f &&
            p.contact_compliance >= 0.0f &&
+           p.constraint_damping >= 0.0f &&
+           p.shape_damping >= 0.0f && p.shape_damping <= 1.0f &&
+           p.volume_rest_scale > 0.0f && p.volume_rest_scale <= 4.0f &&
            p.solver_iterations >= 1 && p.solver_iterations <= 64;
 }
 
@@ -570,16 +577,20 @@ void applyParams(SoftBody& body, const SoftBodyParams& params, bool set_complian
     }
     body.params = params;
     body.solver.solver_iterations = params.solver_iterations;
-    if (set_compliance) {
-        auto& constraints = body.solver.distance_constraints;
-        for (std::size_t i = 0; i < constraints.size(); ++i) {
+    auto& constraints = body.solver.distance_constraints;
+    for (std::size_t i = 0; i < constraints.size(); ++i) {
+        if (set_compliance) {
             constraints[i].compliance = i < body.edge_constraint_count
                 ? params.edge_compliance
                 : params.bending_compliance;
         }
+        constraints[i].damping = params.constraint_damping;
     }
-    for (auto& c : body.solver.surface_volume_constraints)
+    for (auto& c : body.solver.surface_volume_constraints) {
         c.compliance = params.volume_compliance;
+        c.damping = params.constraint_damping;
+        c.rest_scale = params.volume_rest_scale;
+    }
 }
 
 SoftBody* registerBody(SoftWorld* world, std::unique_ptr<SoftBody> body) {
@@ -612,6 +623,7 @@ SoftBody* createClosedBody(SoftWorld* world,
     if (bending_links)
         addBendingLinks(*body, adjacency, params.bending_compliance);
     addGlobalVolumeConstraint(*body);
+    applyParams(*body, params, false); // damping and volume target on the new constraints
     return registerBody(world, std::move(body));
 }
 
@@ -668,6 +680,66 @@ void applyPressure(SoftBody& body, double h) {
             continue;
         const Vec3 force = normals[i] * (body.rest_node_area[i] * scale / len);
         p.velocity = p.velocity + force * (p.inverse_mass * h);
+    }
+}
+
+// Mueller et al. 2007, "Position Based Dynamics", sec. 3.5: blend each node's
+// velocity towards the body's rigid motion (linear + angular). k in [0, 1] per
+// substep; only deformation velocities are damped.
+void applyShapeDamping(SoftBody& body, double k) {
+    auto& particles = body.solver.particles;
+    if (k <= 0.0 || particles.empty())
+        return;
+    double mass = 0.0;
+    Vec3 x_cm{}, v_cm{};
+    for (const auto& p : particles) {
+        if (p.inverse_mass <= 0.0)
+            continue;
+        const double m = 1.0 / p.inverse_mass;
+        mass += m;
+        x_cm = x_cm + p.position * m;
+        v_cm = v_cm + p.velocity * m;
+    }
+    if (mass <= 0.0)
+        return;
+    x_cm = x_cm / mass;
+    v_cm = v_cm / mass;
+
+    // Angular momentum L and inertia tensor I (symmetric, upper triangle).
+    Vec3 L{};
+    double ixx = 0, iyy = 0, izz = 0, ixy = 0, ixz = 0, iyz = 0;
+    for (const auto& p : particles) {
+        if (p.inverse_mass <= 0.0)
+            continue;
+        const double m = 1.0 / p.inverse_mass;
+        const Vec3 r = p.position - x_cm;
+        L = L + r.cross(p.velocity) * m;
+        ixx += m * (r.y * r.y + r.z * r.z);
+        iyy += m * (r.x * r.x + r.z * r.z);
+        izz += m * (r.x * r.x + r.y * r.y);
+        ixy -= m * r.x * r.y;
+        ixz -= m * r.x * r.z;
+        iyz -= m * r.y * r.z;
+    }
+    // omega = I^-1 L via the adjugate.
+    const double c00 = iyy * izz - iyz * iyz;
+    const double c01 = ixz * iyz - ixy * izz;
+    const double c02 = ixy * iyz - ixz * iyy;
+    const double det = ixx * c00 + ixy * c01 + ixz * c02;
+    Vec3 omega{};
+    if (std::abs(det) > 1e-12) {
+        const double c11 = ixx * izz - ixz * ixz;
+        const double c12 = ixy * ixz - ixx * iyz;
+        const double c22 = ixx * iyy - ixy * ixy;
+        omega = Vec3{c00 * L.x + c01 * L.y + c02 * L.z,
+                     c01 * L.x + c11 * L.y + c12 * L.z,
+                     c02 * L.x + c12 * L.y + c22 * L.z} / det;
+    }
+    for (auto& p : particles) {
+        if (p.inverse_mass <= 0.0)
+            continue;
+        const Vec3 rigid = v_cm + omega.cross(p.position - x_cm);
+        p.velocity = p.velocity + (rigid - p.velocity) * k;
     }
 }
 
@@ -935,12 +1007,18 @@ void solveDistanceRange(soft_body::XPBDSolver& solver, std::size_t begin, std::s
             continue;
         const double w = a.inverse_mass + b.inverse_mass;
         const double alpha = c.compliance * inv_h2;
-        if (w + alpha < 1e-12)
+        // Macklin et al. 2016 constraint damping, gamma = alpha~ * beta~ / h.
+        const double gamma = c.compliance * c.damping / h;
+        const double denominator = (1.0 + gamma) * w + alpha;
+        if (denominator < 1e-12)
             continue;
         const double C = length - c.rest_length;
-        const double dl = (-C - alpha * c.lambda) / (w + alpha);
-        c.lambda += dl;
         const Vec3 g = delta / length;
+        const double rate = gamma > 0.0
+            ? g.dot((a.position - a.previous_position) - (b.position - b.previous_position))
+            : 0.0;
+        const double dl = (-C - alpha * c.lambda - gamma * rate) / denominator;
+        c.lambda += dl;
         a.position = a.position + g * (a.inverse_mass * dl);
         b.position = b.position - g * (b.inverse_mass * dl);
     }
@@ -1105,9 +1183,11 @@ void substep(SoftWorld* world, double h, double& predict_s, double& constraint_s
     }
     softContactVelocities(world, h, gravity);
     for (SoftBody* body : world->bodies) {
+        applyShapeDamping(*body, body->params.shape_damping);
         if (body->params.damping <= 0.0f)
             continue;
-        const double factor = std::pow(1.0 - body->params.damping, h / kBulletFrameDt);
+        // Bullet kDP style, applied once per substep.
+        const double factor = 1.0 - static_cast<double>(body->params.damping);
         for (auto& p : body->solver.particles)
             p.velocity = p.velocity * factor;
     }

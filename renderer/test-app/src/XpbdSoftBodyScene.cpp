@@ -324,7 +324,7 @@ SoftBody* XpbdSoftBodyScene::CreateBall()
 
 SoftBody* XpbdSoftBodyScene::CreateBox()
 {
-    const SoftBodyParams params = ToBoxBodyParams(m_ballParams);
+    const SoftBodyParams params = ToBoxBodyParams(m_boxParams);
     return m_api.softBodyCreateCubeEx(
         m_world,
         {xpbd_scene::kBoxCenter[0], xpbd_scene::kBoxCenter[1], xpbd_scene::kBoxCenter[2]},
@@ -334,13 +334,20 @@ SoftBody* XpbdSoftBodyScene::CreateBox()
 
 bool XpbdSoftBodyScene::ApplyParameters()
 {
+    // World settings (substeps, ground friction) are shared; each body gets
+    // only its own parameter set.
     const SoftWorldSettings settings = ToWorldSettings(m_ballParams);
-    const SoftBodyParams ball = ToBallBodyParams(m_ballParams);
-    const SoftBodyParams box = ToBoxBodyParams(m_ballParams);
     bool ok = m_api.softWorldSetSettings(m_world, &settings) != 0;
-    ok &= m_api.softBodySetParams(m_ball, &ball) != 0;
+    if (m_ball != nullptr)
+    {
+        const SoftBodyParams ball = ToBallBodyParams(m_ballParams);
+        ok &= m_api.softBodySetParams(m_ball, &ball) != 0;
+    }
     if (m_cube != nullptr)
+    {
+        const SoftBodyParams box = ToBoxBodyParams(m_boxParams);
         ok &= m_api.softBodySetParams(m_cube, &box) != 0;
+    }
     return ok;
 }
 
