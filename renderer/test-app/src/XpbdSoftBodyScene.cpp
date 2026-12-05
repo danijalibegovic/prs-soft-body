@@ -6,10 +6,16 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
 #include <utility>
 
 namespace
 {
+    constexpr glm::vec3 kBallColor{0.95f, 0.95f, 0.98f}; // same as the Bullet scene
+    constexpr glm::vec3 kBoxColor{1.0f, 0.35f, 0.18f};
+
     std::unique_ptr<MeshBuffer> CreateDynamicMesh(const std::vector<VertexPC>& vertices,
                                                   const std::vector<unsigned int>& indices)
     {
@@ -42,39 +48,77 @@ namespace
             GL_DYNAMIC_DRAW);
     }
 
+    glm::vec3 ToGlm(const SoftVec3& v) { return {v.x, v.y, v.z}; }
+
+    /// Fills the unindexed ball vertices (3 per triangle) with flat face normals
+    /// (like the Bullet scene's dFdx/dFdy shading) or smooth node normals.
     void UpdateSurfaceVertices(const std::vector<SoftVec3>& positions,
                                const std::vector<unsigned int>& indices,
+                               bool flat,
+                               std::vector<glm::vec3>& node_normals,
                                std::vector<XpbdSurfaceVertex>& vertices)
     {
-        for (size_t i = 0; i < positions.size(); ++i)
+        if (!flat)
         {
-            vertices[i].position = {
-                positions[i].x, positions[i].y, positions[i].z
-            };
-            vertices[i].normal = {0.0f, 0.0f, 0.0f};
+            node_normals.assign(positions.size(), glm::vec3(0.0f));
+            for (size_t i = 0; i + 2 < indices.size(); i += 3)
+            {
+                const glm::vec3 a = ToGlm(positions[indices[i]]);
+                const glm::vec3 n = glm::cross(ToGlm(positions[indices[i + 1]]) - a,
+                                               ToGlm(positions[indices[i + 2]]) - a);
+                for (int k = 0; k < 3; ++k)
+                    node_normals[indices[i + k]] += n;
+            }
+            for (auto& n : node_normals)
+            {
+                const float length = glm::length(n);
+                n = length > 1e-8f ? n / length : glm::vec3(0.0f, 1.0f, 0.0f);
+            }
         }
 
         for (size_t i = 0; i + 2 < indices.size(); i += 3)
         {
-            const unsigned int a = indices[i];
-            const unsigned int b = indices[i + 1];
-            const unsigned int c = indices[i + 2];
-            const glm::vec3 normal = glm::cross(
-                vertices[b].position - vertices[a].position,
-                vertices[c].position - vertices[a].position);
-            vertices[a].normal += normal;
-            vertices[b].normal += normal;
-            vertices[c].normal += normal;
+            const glm::vec3 a = ToGlm(positions[indices[i]]);
+            const glm::vec3 b = ToGlm(positions[indices[i + 1]]);
+            const glm::vec3 c = ToGlm(positions[indices[i + 2]]);
+            glm::vec3 face = glm::cross(b - a, c - a);
+            const float length = glm::length(face);
+            face = length > 1e-12f ? face / length : glm::vec3(0.0f, 1.0f, 0.0f);
+            const glm::vec3 corners[3] = {a, b, c};
+            for (int k = 0; k < 3; ++k)
+            {
+                auto& v = vertices[i + k];
+                v.position = corners[k];
+                v.normal = flat ? face : node_normals[indices[i + k]];
+                v.color = kBallColor;
+            }
         }
+    }
 
-        for (auto& vertex : vertices)
+    void HelpTooltip(const char* text)
+    {
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", text);
+    }
+
+    /// Logarithmic compliance slider (Ctrl+click for exact input) with a tooltip
+    /// showing the value where the constraint starts to become noticeably soft.
+    bool ComplianceSlider(const char* label, float* value, float min, float max,
+                          float soft_reference, const char* what)
+    {
+        const bool changed = ImGui::SliderFloat(
+            label, value, min, max, "%.2e",
+            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
         {
-            const float length = glm::length(vertex.normal);
-            if (length > 1e-8f)
-                vertex.normal /= length;
-            else
-                vertex.normal = {0.0f, 1.0f, 0.0f};
+            ImGui::SetTooltip(
+                "%s\nHigher compliance = softer (compliance = 1 / stiffness).\n"
+                "Becomes noticeably soft above ~dt^2 * w = %.2e\n"
+                "(substep dt, w = summed inverse mass of the constraint).\n"
+                "Ctrl+click to type an exact value.",
+                what, soft_reference);
         }
+        return changed;
     }
 }
 
@@ -86,6 +130,19 @@ XpbdSoftBodyScene::~XpbdSoftBodyScene()
 
 void XpbdSoftBodyScene::OnActivated()
 {
+    // Scripted runs: XPBD_METRICS_CSV=<path> records metrics on activation.
+    char* env_path = nullptr;
+    size_t env_length = 0;
+    if (_dupenv_s(&env_path, &env_length, "XPBD_METRICS_CSV") == 0 && env_path != nullptr)
+    {
+        if (env_path[0] != '\0')
+        {
+            m_metricsPath = env_path;
+            m_recordMetrics = true;
+            m_metricsStatus = "Recording...";
+        }
+        std::free(env_path);
+    }
     ResetSimulation();
 }
 
@@ -94,92 +151,228 @@ void XpbdSoftBodyScene::OnImGuiRender()
     ImGui::Begin("Physics", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::TextUnformatted("Backend: XPBD");
     ImGui::Separator();
-    ImGui::Text("XPBD step: %.3f ms", m_physicsStats.total_ms);
+    ImGui::Text("Frame: %.1f FPS", ImGui::GetIO().Framerate);
+    ImGui::Text("XPBD step (1 frame, %d substeps): %.3f ms",
+                m_ballParams.substeps, m_physicsStats.total_ms);
     ImGui::Text("  Predict: %.3f ms", m_physicsStats.prediction_ms);
-    ImGui::Text("  Constraints: %.3f ms", m_physicsStats.constraints_ms);
-    ImGui::Text("  Collisions: %.3f ms", m_physicsStats.collision_ms);
+    ImGui::Text("  Constraints + contacts: %.3f ms", m_physicsStats.constraints_ms);
+    ImGui::Text("  Collision detection: %.3f ms", m_physicsStats.collision_ms);
     ImGui::Text("  Velocity/update: %.3f ms", m_physicsStats.update_ms);
     ImGui::Text("Nodes: %zu", m_physicsStats.node_count);
     ImGui::Text("Faces: %zu", m_physicsStats.face_count);
+    ImGui::Text("Sim time: %.2f s  dropped frame steps: %d", m_simTime, m_droppedFrames);
 
     if (ImGui::CollapsingHeader("Ball", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        const size_t vertex_count =
-            m_ball != nullptr ? m_api.softBodyGetNodeCount(m_ball) : 0;
-        const size_t triangle_count =
-            m_ball != nullptr ? m_api.softBodyGetFaceCount(m_ball) : 0;
-        ImGui::Text("Vertices: %zu", vertex_count);
-        ImGui::Text("Triangles: %zu", triangle_count);
+        const size_t vertex_count = m_ball != nullptr ? m_api.softBodyGetNodeCount(m_ball) : 0;
+        const size_t triangle_count = m_ball != nullptr ? m_api.softBodyGetFaceCount(m_ball) : 0;
+        ImGui::Text("Vertices: %zu  Triangles: %zu", vertex_count, triangle_count);
+        if (m_ball != nullptr)
+            ImGui::Text("Edge links: %zu  Bending links: %zu",
+                        m_api.softBodyGetEdgeConstraintCount(m_ball),
+                        m_api.softBodyGetBendingConstraintCount(m_ball));
+
+        // Reference compliance where a constraint becomes noticeably soft.
+        const float h = m_ballParams.frame_timestep / std::max(1, m_ballParams.substeps);
+        const float mean_w = m_ball != nullptr ? m_api.softBodyGetMeanInverseMass(m_ball) : 0.0f;
+        const float link_reference = h * h * 2.0f * mean_w;
+        const float area = 4.0f * 3.14159265f * xpbd_scene::kBallRadius * xpbd_scene::kBallRadius;
+        const float volume_reference =
+            vertex_count > 0 ? h * h * mean_w * area * area / static_cast<float>(vertex_count) : 0.0f;
 
         bool changed = false;
-        changed |= ImGui::SliderFloat(
-            "Edge compliance", &m_ballParams.edge_compliance,
-            1e-8f, 1e-2f, "%.1e", ImGuiSliderFlags_Logarithmic);
-        changed |= ImGui::SliderFloat(
-            "Bending compliance", &m_ballParams.bending_compliance,
-            1e-7f, 1e-1f, "%.1e", ImGuiSliderFlags_Logarithmic);
-        changed |= ImGui::SliderFloat(
-            "Volume compliance", &m_ballParams.volume_compliance,
-            1e-9f, 1e-3f, "%.1e", ImGuiSliderFlags_Logarithmic);
-        changed |= ImGui::SliderInt(
-            "Solver iterations", &m_ballParams.solver_iterations, 2, 16);
-        ImGui::SliderInt(
-            "Mesh frequency (Reset required)", &m_ballParams.mesh_frequency,
-            1, 16);
-        changed |= ImGui::SliderFloat(
-            "Mass", &m_ballParams.total_mass, 0.1f, 2.0f, "%.2f");
-        changed |= ImGui::SliderFloat(
-            "Restitution", &m_ballParams.restitution, 0.0f, 0.6f, "%.2f");
-        changed |= ImGui::SliderFloat(
-            "Ground friction", &m_ballParams.ground_friction, 0.0f, 1.0f, "%.2f");
-        changed |= ImGui::SliderFloat(
-            "Velocity damping", &m_ballParams.velocity_damping,
-            0.0f, 0.15f, "%.3f");
-
-        float timestep_ms = m_ballParams.fixed_timestep * 1000.0f;
-        if (ImGui::SliderFloat(
-                "Physics step (ms)", &timestep_ms,
-                1000.0f / 240.0f, 1000.0f / 60.0f, "%.2f"))
+        if (ImGui::TreeNodeEx("Solver", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            m_ballParams.fixed_timestep = timestep_ms / 1000.0f;
+            changed |= ImGui::SliderInt("Substeps / frame", &m_ballParams.substeps, 1, 40);
+            HelpTooltip("XPBD substeps per physics step; substep dt = step / substeps.\n"
+                        "More substeps = stiffer, more accurate, more work.");
+            changed |= ImGui::SliderInt("Iterations / substep", &m_ballParams.solver_iterations, 1, 16);
+            HelpTooltip("Constraint iterations per substep. XPBD prefers many substeps\n"
+                        "with 1 iteration over few substeps with many iterations.");
+            float timestep_ms = m_ballParams.frame_timestep * 1000.0f;
+            if (ImGui::SliderFloat("Physics step (ms)", &timestep_ms,
+                                   1000.0f / 240.0f, 1000.0f / 30.0f, "%.2f"))
+                m_ballParams.frame_timestep = timestep_ms / 1000.0f;
+            HelpTooltip("Fixed physics step (Bullet scene: 16.67 ms = 1/60 s).");
+            ImGui::SliderInt("Max steps / frame", &m_ballParams.max_frame_steps, 1, 16);
+            HelpTooltip("Physics steps allowed per rendered frame; extra time is dropped\n"
+                        "(no spiral of death).");
+            ImGui::TreePop();
         }
-        changed |= ImGui::SliderInt(
-            "Max substeps/frame", &m_ballParams.max_substeps, 1, 16);
+        if (ImGui::TreeNodeEx("Constraints", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            changed |= ComplianceSlider("Edge compliance", &m_ballParams.edge_compliance,
+                                        1e-8f, 1.0f, link_reference,
+                                        "One distance constraint per mesh edge.");
+            changed |= ImGui::Checkbox("Bending links", &m_ballParams.enable_bending);
+            HelpTooltip("Bullet-style bending: distance links between nodes two edges apart\n"
+                        "(generateBendingConstraints(2)). Applies immediately.");
+            ImGui::BeginDisabled(!m_ballParams.enable_bending);
+            changed |= ComplianceSlider("Bending compliance", &m_ballParams.bending_compliance,
+                                        1e-8f, 10.0f, link_reference,
+                                        "Links between nodes at graph distance 2.");
+            ImGui::EndDisabled();
+            changed |= ImGui::SliderFloat("Pressure (kPR)", &m_ballParams.pressure,
+                                          0.0f, 100.0f, "%.1f");
+            HelpTooltip("Bullet kPR: outward force area * kPR / volume on every node.\n"
+                        "The Bullet ball uses 35. 0 disables it.");
+            changed |= ImGui::Checkbox("Volume constraint", &m_ballParams.enable_volume);
+            HelpTooltip("Global XPBD volume constraint (not used by the Bullet ball).\n"
+                        "Applies immediately.");
+            ImGui::BeginDisabled(!m_ballParams.enable_volume);
+            changed |= ComplianceSlider("Volume compliance", &m_ballParams.volume_compliance,
+                                        1e-8f, 1.0f, volume_reference,
+                                        "Global volume constraint.");
+            ImGui::EndDisabled();
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNodeEx("Material and contacts", 0))
+        {
+            changed |= ImGui::SliderFloat("Mass (kg)", &m_ballParams.total_mass, 0.1f, 2.0f, "%.2f");
+            changed |= ImGui::SliderFloat("Velocity damping", &m_ballParams.damping,
+                                          0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            HelpTooltip("Bullet kDP: v *= (1 - damping) per 1/60 s, split over substeps.\n"
+                        "Higher = less wobble, faster settling.");
+            changed |= ImGui::SliderFloat("Friction (kDF)", &m_ballParams.friction, 0.0f, 2.0f, "%.2f");
+            HelpTooltip("Contact friction. Ground: friction * ground friction;\n"
+                        "ball-box: max of both bodies (Bullet rules).");
+            changed |= ImGui::SliderFloat("Ground friction", &m_ballParams.ground_friction,
+                                          0.0f, 2.0f, "%.2f");
+            changed |= ImGui::SliderFloat("Restitution", &m_ballParams.restitution, 0.0f, 1.0f, "%.2f");
+            HelpTooltip("Bounciness of contacts. Bullet soft contacts have none (0).");
+            changed |= ImGui::SliderFloat("Contact margin (m)", &m_ballParams.contact_margin,
+                                          0.0f, 0.2f, "%.3f");
+            HelpTooltip("Bullet collision margin: nodes rest this far from surfaces.");
+            changed |= ImGui::SliderFloat("Contact compliance", &m_ballParams.contact_compliance,
+                                          0.0f, 1e-2f, "%.2e", ImGuiSliderFlags_Logarithmic);
+            HelpTooltip("0 = hard contact. Higher = softer contact (more sinking).");
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNodeEx("Mesh", 0))
+        {
+            int mesh_type = m_ballParams.mesh_type;
+            const char* mesh_names[] = {"Icosphere", "Bullet ellipsoid"};
+            if (ImGui::Combo("Mesh", &mesh_type, mesh_names, 2))
+            {
+                m_ballParams.mesh_type = mesh_type;
+                m_ballParams.mesh_resolution =
+                    mesh_type == SOFT_SPHERE_MESH_ICOSPHERE ? 5 : 256;
+            }
+            if (m_ballParams.mesh_type == SOFT_SPHERE_MESH_ICOSPHERE)
+                ImGui::SliderInt("Frequency", &m_ballParams.mesh_resolution, 1, 16);
+            else
+                ImGui::SliderInt("Resolution (nodes - 3)", &m_ballParams.mesh_resolution, 16, 1024);
+            const bool mesh_dirty = m_ballParams.mesh_type != m_activeMeshType ||
+                                    m_ballParams.mesh_resolution != m_activeMeshResolution;
+            if (mesh_dirty)
+                ImGui::TextColored({1.0f, 0.8f, 0.2f, 1.0f}, "Reset required (mesh changed)");
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNodeEx("Rendering", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Checkbox("Flat shading", &m_ballParams.flat_shading);
+            HelpTooltip("Per-face normals like the Bullet scene; off = smooth normals.");
+            ImGui::TreePop();
+        }
 
-        if (changed && m_ball != nullptr && !ApplyBallParameters())
+        if (changed && m_ball != nullptr && !ApplyParameters())
             spdlog::error("[XPBD] Failed to apply ball parameters");
+
+        ImGui::Separator();
+        if (ImGui::Button("Bullet preset"))
+        {
+            const bool flat = m_ballParams.flat_shading;
+            m_ballParams = BulletPreset();
+            m_ballParams.flat_shading = flat;
+            ResetSimulation();
+        }
+        HelpTooltip("Calibrated defaults that match the Bullet Soft Cube scene\n"
+                    "(resets the scene).");
+        ImGui::SameLine();
         if (ImGui::Button("Reset ball"))
             ResetBall();
+        ImGui::SameLine();
+        if (ImGui::Button("Reset scene"))
+            ResetSimulation();
+        if (m_ballParams.mesh_type != m_activeMeshType ||
+            m_ballParams.mesh_resolution != m_activeMeshResolution)
+            ImGui::TextColored({1.0f, 0.8f, 0.2f, 1.0f},
+                               "Mesh changed: press Reset ball to apply");
+    }
+
+    if (ImGui::CollapsingHeader("Debug metrics"))
+    {
+        if (ImGui::Checkbox("Record CSV", &m_recordMetrics) && m_recordMetrics)
+            StartRecording();
+        HelpTooltip("Resets the scene and logs ball metrics every physics step.\n"
+                    "Saved automatically after the duration below.");
+        ImGui::SliderFloat("Duration (s)", &m_recordSeconds, 1.0f, 30.0f, "%.0f");
+        ImGui::Text("File: %s", m_metricsPath.c_str());
+        if (!m_recorder.Empty() && ImGui::Button("Save now"))
+            SaveMetrics();
+        if (!m_metricsStatus.empty())
+            ImGui::TextWrapped("%s", m_metricsStatus.c_str());
     }
     ImGui::End();
 }
 
 SoftBody* XpbdSoftBodyScene::CreateBall()
 {
-    return m_api.softBodyCreateSphere(
-        m_world, {0.0f, 7.5f, 0.0f}, 1.75f,
-        static_cast<size_t>(m_ballParams.mesh_frequency),
-        m_ballParams.total_mass,
-        m_ballParams.edge_compliance,
-        m_ballParams.bending_compliance,
-        m_ballParams.volume_compliance,
-        static_cast<size_t>(m_ballParams.solver_iterations),
-        m_ballParams.restitution,
-        m_ballParams.ground_friction,
-        m_ballParams.velocity_damping);
+    const SoftSphereDesc desc = ToBallDesc(m_ballParams);
+    return m_api.softBodyCreateSphereEx(m_world, &desc);
 }
 
-bool XpbdSoftBodyScene::ApplyBallParameters()
+SoftBody* XpbdSoftBodyScene::CreateBox()
 {
-    return m_api.softBodySetSphereParameters(
-        m_ball, m_ballParams.total_mass,
-        m_ballParams.edge_compliance,
-        m_ballParams.bending_compliance,
-        m_ballParams.volume_compliance,
-        static_cast<size_t>(m_ballParams.solver_iterations),
-        m_ballParams.restitution,
-        m_ballParams.ground_friction,
-        m_ballParams.velocity_damping) != 0;
+    const SoftBodyParams params = ToBoxBodyParams(m_ballParams);
+    return m_api.softBodyCreateCubeEx(
+        m_world,
+        {xpbd_scene::kBoxCenter[0], xpbd_scene::kBoxCenter[1], xpbd_scene::kBoxCenter[2]},
+        {xpbd_scene::kBoxHalfExtent, xpbd_scene::kBoxHalfExtent, xpbd_scene::kBoxHalfExtent},
+        &params);
+}
+
+bool XpbdSoftBodyScene::ApplyParameters()
+{
+    const SoftWorldSettings settings = ToWorldSettings(m_ballParams);
+    const SoftBodyParams ball = ToBallBodyParams(m_ballParams);
+    const SoftBodyParams box = ToBoxBodyParams(m_ballParams);
+    bool ok = m_api.softWorldSetSettings(m_world, &settings) != 0;
+    ok &= m_api.softBodySetParams(m_ball, &ball) != 0;
+    if (m_cube != nullptr)
+        ok &= m_api.softBodySetParams(m_cube, &box) != 0;
+    return ok;
+}
+
+bool XpbdSoftBodyScene::RebuildBallMesh()
+{
+    const size_t node_count = m_api.softBodyGetNodeCount(m_ball);
+    const size_t index_count = m_api.softBodyGetFaceCount(m_ball) * 3;
+    std::vector<SoftVec3> positions(node_count);
+    std::vector<unsigned int> indices(index_count);
+    if (m_api.softBodyCopyNodePositions(m_ball, positions.data(), node_count) != node_count ||
+        m_api.softBodyCopyIndices(m_ball, indices.data(), index_count) != index_count)
+    {
+        spdlog::error("[XPBD] Failed to read ball mesh data");
+        return false;
+    }
+    std::vector<XpbdSurfaceVertex> vertices(index_count);
+    UpdateSurfaceVertices(positions, indices, m_ballParams.flat_shading,
+                          m_ballNodeNormals, vertices);
+    std::vector<unsigned int> draw_indices(index_count);
+    std::iota(draw_indices.begin(), draw_indices.end(), 0u);
+    auto mesh = CreateDynamicSurfaceMesh(vertices, draw_indices);
+
+    m_ballPositions = std::move(positions);
+    m_ballIndices = std::move(indices);
+    m_ballVertices = std::move(vertices);
+    if (m_ballMesh == nullptr)
+        m_ballMesh = std::move(mesh);
+    else
+        *m_ballMesh = std::move(*mesh); // keep the RenderItem's pointer valid
+    m_activeMeshType = m_ballParams.mesh_type;
+    m_activeMeshResolution = m_ballParams.mesh_resolution;
+    return true;
 }
 
 void XpbdSoftBodyScene::ResetBall()
@@ -190,58 +383,35 @@ void XpbdSoftBodyScene::ResetBall()
         spdlog::error("[XPBD] Could not recreate ball with current parameters");
         return;
     }
-
-    if (m_ballMesh == nullptr)
-    {
-        m_api.softBodyDestroy(replacement);
-        spdlog::error("[XPBD] Cannot reset ball before its render mesh is initialized");
-        return;
-    }
-
-    std::vector<SoftVec3> positions(m_api.softBodyGetNodeCount(replacement));
-    std::vector<unsigned int> indices(
-        m_api.softBodyGetFaceCount(replacement) * 3);
-    if (m_api.softBodyCopyNodePositions(
-            replacement, positions.data(), positions.size()) != positions.size() ||
-        m_api.softBodyCopyIndices(
-            replacement, indices.data(), indices.size()) != indices.size())
-    {
-        m_api.softBodyDestroy(replacement);
-        spdlog::error("[XPBD] Failed to read recreated ball mesh data");
-        return;
-    }
-
-    std::vector<XpbdSurfaceVertex> vertices(positions.size());
-    for (auto& vertex : vertices)
-        vertex.color = {0.95f, 0.95f, 0.98f};
-    UpdateSurfaceVertices(positions, indices, vertices);
-    auto replacement_mesh =
-        CreateDynamicSurfaceMesh(vertices, indices);
-
-    SoftBody* previous_ball = m_ball;
+    if (m_ball != nullptr)
+        m_api.softBodyDestroy(m_ball);
     m_ball = replacement;
-    m_ballPositions = std::move(positions);
-    m_ballIndices = std::move(indices);
-    m_ballVertices = std::move(vertices);
-    *m_ballMesh = std::move(*replacement_mesh);
-    if (previous_ball != nullptr)
-        m_api.softBodyDestroy(previous_ball);
+    RebuildBallMesh();
 }
 
 void XpbdSoftBodyScene::ResetSimulation()
 {
     if (m_world != nullptr)
         m_api.softWorldDestroy(m_world);
-    m_world = m_api.softWorldCreate({0.0f, -9.81f, 0.0f});
-    m_cube = m_api.softBodyCreateCube(
-        m_world, {0.0f, 4.0f, 0.0f}, {1.25f, 1.25f, 1.25f}, 4.0f);
+    m_world = m_api.softWorldCreate({0.0f, xpbd_scene::kGravityY, 0.0f});
+    const SoftWorldSettings settings = ToWorldSettings(m_ballParams);
+    m_api.softWorldSetSettings(m_world, &settings);
+    m_cube = CreateBox();
     m_ball = CreateBall();
     m_accumulator = 0.0f;
+    m_simTime = 0.0f;
+    m_droppedFrames = 0;
     m_physicsStats = {};
-    if (m_cube != nullptr)
+    if (m_cube != nullptr && m_cubeMesh != nullptr)
         UpdateBodyMesh(m_cube, m_cubeVertices, *m_cubeMesh);
     if (m_ball != nullptr)
-        UpdateBallMesh();
+        RebuildBallMesh();
+    if (m_recordMetrics)
+    {
+        std::vector<SoftVec3> positions(m_ballPositions);
+        m_recorder.Begin(positions, m_ballIndices, m_ballParams.total_mass);
+        RecordMetrics();
+    }
 }
 
 bool XpbdSoftBodyScene::Setup()
@@ -260,6 +430,11 @@ bool XpbdSoftBodyScene::Setup()
 
     if (!m_api.Load())
         return false;
+    if (!m_api.HasExtendedApi())
+    {
+        spdlog::error("[XPBD] Adapter DLL is too old (missing extended API)");
+        return false;
+    }
 
     m_shader = std::make_unique<ShaderProgram>(
         "assets/shaders/basic.vert", "assets/shaders/basic.frag");
@@ -294,24 +469,21 @@ bool XpbdSoftBodyScene::Setup()
     ground_item.transform.SetRotationEulerDegrees({-90.0f, 0.0f, 0.0f});
     AddObject(ground_item);
 
-    m_world = m_api.softWorldCreate({0.0f, -9.81f, 0.0f});
+    m_world = m_api.softWorldCreate({0.0f, xpbd_scene::kGravityY, 0.0f});
     if (m_world == nullptr)
     {
         spdlog::error("[XPBD] softWorldCreate returned null");
         return false;
     }
-    m_cube = m_api.softBodyCreateCube(
-        m_world, {0.0f, 4.0f, 0.0f}, {1.25f, 1.25f, 1.25f}, 4.0f);
+    const SoftWorldSettings settings = ToWorldSettings(m_ballParams);
+    m_api.softWorldSetSettings(m_world, &settings);
+    m_cube = CreateBox();
     m_ball = CreateBall();
     if (m_cube == nullptr || m_ball == nullptr)
     {
         spdlog::error("[XPBD] Body creation failed (cube={}, ball={})",
                       static_cast<const void*>(m_cube),
                       static_cast<const void*>(m_ball));
-        if (m_cube != nullptr)
-            m_api.softBodyDestroy(m_cube);
-        if (m_ball != nullptr)
-            m_api.softBodyDestroy(m_ball);
         m_api.softWorldDestroy(m_world);
         m_cube = nullptr;
         m_ball = nullptr;
@@ -325,8 +497,7 @@ bool XpbdSoftBodyScene::Setup()
     m_api.softBodyCopyIndices(m_cube, cube_indices.data(), cube_indices.size());
     m_cubeVertices.resize(m_cubePositions.size());
     for (size_t i = 0; i < m_cubePositions.size(); ++i)
-        m_cubeVertices[i] = {{m_cubePositions[i].x, m_cubePositions[i].y, m_cubePositions[i].z},
-                             {1.0f, 0.35f, 0.18f}};
+        m_cubeVertices[i] = {ToGlm(m_cubePositions[i]), kBoxColor};
     m_cubeMesh = CreateDynamicMesh(m_cubeVertices, cube_indices);
     RenderItem cube_item;
     cube_item.mesh = m_cubeMesh.get();
@@ -334,15 +505,8 @@ bool XpbdSoftBodyScene::Setup()
     cube_item.flags.castShadow = false;
     AddObject(cube_item);
 
-    m_ballPositions.resize(m_api.softBodyGetNodeCount(m_ball));
-    m_api.softBodyCopyNodePositions(m_ball, m_ballPositions.data(), m_ballPositions.size());
-    m_ballIndices.resize(m_api.softBodyGetFaceCount(m_ball) * 3);
-    m_api.softBodyCopyIndices(m_ball, m_ballIndices.data(), m_ballIndices.size());
-    m_ballVertices.resize(m_ballPositions.size());
-    for (size_t i = 0; i < m_ballPositions.size(); ++i)
-        m_ballVertices[i].color = {0.95f, 0.95f, 0.98f};
-    UpdateSurfaceVertices(m_ballPositions, m_ballIndices, m_ballVertices);
-    m_ballMesh = CreateDynamicSurfaceMesh(m_ballVertices, m_ballIndices);
+    if (!RebuildBallMesh())
+        return false;
     RenderItem ball_item;
     ball_item.mesh = m_ballMesh.get();
     ball_item.shader = m_ballShader.get();
@@ -355,13 +519,11 @@ void XpbdSoftBodyScene::UpdateBallMesh()
 {
     if (m_ball == nullptr || m_ballMesh == nullptr)
         return;
-
-    if (m_api.softBodyCopyNodePositions(
-            m_ball, m_ballPositions.data(), m_ballPositions.size()) !=
+    if (m_api.softBodyCopyNodePositions(m_ball, m_ballPositions.data(), m_ballPositions.size()) !=
         m_ballPositions.size())
         return;
-
-    UpdateSurfaceVertices(m_ballPositions, m_ballIndices, m_ballVertices);
+    UpdateSurfaceVertices(m_ballPositions, m_ballIndices, m_ballParams.flat_shading,
+                          m_ballNodeNormals, m_ballVertices);
     m_ballMesh->UpdateVertexData(
         m_ballVertices.data(),
         static_cast<GLsizeiptr>(m_ballVertices.size() * sizeof(XpbdSurfaceVertex)));
@@ -371,37 +533,88 @@ void XpbdSoftBodyScene::UpdateBodyMesh(SoftBody* body,
                                        std::vector<VertexPC>& vertices,
                                        MeshBuffer& mesh)
 {
-    if (m_api.softBodyCopyNodePositions(body, m_cubePositions.data(),
-                                        m_cubePositions.size()) !=
+    if (m_api.softBodyCopyNodePositions(body, m_cubePositions.data(), m_cubePositions.size()) !=
         m_cubePositions.size())
         return;
     for (size_t i = 0; i < m_cubePositions.size(); ++i)
-        vertices[i].position = {
-            m_cubePositions[i].x, m_cubePositions[i].y, m_cubePositions[i].z
-        };
+        vertices[i].position = ToGlm(m_cubePositions[i]);
     mesh.UpdateVertexData(vertices.data(),
                           static_cast<GLsizeiptr>(vertices.size() * sizeof(VertexPC)));
+}
+
+void XpbdSoftBodyScene::StartRecording()
+{
+    m_metricsStatus = "Recording...";
+    ResetSimulation(); // starts the recorder from the initial state
+}
+
+void XpbdSoftBodyScene::RecordMetrics()
+{
+    float box_top = -1e9f;
+    if (m_cube != nullptr)
+    {
+        m_boxScratch.resize(m_api.softBodyGetNodeCount(m_cube));
+        m_api.softBodyCopyNodePositions(m_cube, m_boxScratch.data(), m_boxScratch.size());
+        for (const auto& p : m_boxScratch)
+            box_top = std::max(box_top, p.y);
+    }
+    const float dt = m_recorder.Rows().empty() ? 0.0f : m_ballParams.frame_timestep;
+    m_api.softBodyCopyNodePositions(m_ball, m_ballPositions.data(), m_ballPositions.size());
+    m_recorder.Record(m_simTime, dt, m_ballPositions, box_top);
+    if (m_simTime + 1e-4f >= m_recordSeconds)
+    {
+        SaveMetrics();
+        m_recordMetrics = false;
+    }
+}
+
+void XpbdSoftBodyScene::SaveMetrics()
+{
+    if (!m_recorder.WriteCsv(m_metricsPath))
+    {
+        m_metricsStatus = "Could not write " + m_metricsPath;
+        return;
+    }
+    const SoftBodyMetricsSummary s = m_recorder.Summarize();
+    char buffer[512];
+    std::snprintf(buffer, sizeof(buffer),
+                  "Saved %zu rows. First contact %.2f s, max compression %.2f, "
+                  "final height %.2f, width %.2f x %.2f, volume %.3f",
+                  m_recorder.Rows().size(), s.first_contact_time, s.max_compression,
+                  s.final_height, s.final_width_x, s.final_width_z, s.final_volume_ratio);
+    m_metricsStatus = buffer;
+    spdlog::info("[XPBD] Metrics: {}", m_metricsStatus);
 }
 
 void XpbdSoftBodyScene::OnUpdate(float deltaTime, IInputProvider& input)
 {
     UpdateStandardCameraAndPlayer(deltaTime, input, m_playerPosition, m_moveDirection);
+    if (m_world == nullptr)
+        return;
+
+    // Fixed-step accumulator like the Bullet scene. Each physics step runs
+    // `substeps` XPBD substeps inside softWorldStep. At most max_frame_steps
+    // steps per rendered frame; the rest of the time is dropped.
+    const float step = m_ballParams.frame_timestep;
     m_accumulator = std::min(m_accumulator + deltaTime, 0.25f);
-    const float fixed_timestep = m_ballParams.fixed_timestep;
-    const int max_substeps = m_ballParams.max_substeps;
-    int substeps = 0;
-    while (m_accumulator >= fixed_timestep && substeps < max_substeps)
+    int steps = 0;
+    while (m_accumulator >= step && steps < m_ballParams.max_frame_steps)
     {
-        m_api.softWorldStep(m_world, fixed_timestep);
+        m_api.softWorldStep(m_world, step);
         m_api.softWorldGetStats(m_world, &m_physicsStats);
-        m_accumulator -= fixed_timestep;
-        ++substeps;
+        m_accumulator -= step;
+        m_simTime += step;
+        ++steps;
+        if (m_recordMetrics)
+            RecordMetrics();
+    }
+    if (m_accumulator >= step)
+    {
+        m_droppedFrames += static_cast<int>(m_accumulator / step);
+        m_accumulator = std::fmod(m_accumulator, step);
     }
 
-    if (substeps == max_substeps && m_accumulator >= fixed_timestep)
-        m_accumulator = std::fmod(m_accumulator, fixed_timestep);
-
-    if (substeps > 0)
+    if (steps > 0)
     {
         UpdateBodyMesh(m_cube, m_cubeVertices, *m_cubeMesh);
         UpdateBallMesh();

@@ -1,13 +1,15 @@
 #pragma once
-
 #include "scene/Scene.h"
 #include "core/MeshBuffer.h"
 #include "core/Primitives.h"
 #include "core/ShaderProgram.h"
+#include "SoftBodyMetrics.h"
+#include "XpbdSceneConfig.h"
 #include "XpbdSoftBodyApi.h"
 
 #include <glm/vec3.hpp>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct XpbdSurfaceVertex
@@ -15,21 +17,6 @@ struct XpbdSurfaceVertex
     glm::vec3 position{0.0f};
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
     glm::vec3 color{1.0f};
-};
-
-struct XpbdBallParams
-{
-    float edge_compliance = 1e-7f;       // Higher compliance = softer edge stretching.
-    float bending_compliance = 2e-5f;   // Higher compliance = easier bending/more squash.
-    float volume_compliance = 1e-8f;    // Higher compliance = more volume change.
-    int solver_iterations = 12;         // Fewer iterations = softer/faster; more = stiffer.
-    int mesh_frequency = 7;              // More segments = more particles; reset to apply.
-    float fixed_timestep = 1.0f / 120.0f; // Smaller step = more stable, but more work.
-    int max_substeps = 8;                // Higher cap = more catch-up work per frame.
-    float total_mass = 0.6f;             // Lower mass = more responsive to external forces.
-    float restitution = 0.12f;           // Higher value = bouncier ground impacts.
-    float ground_friction = 0.35f;       // Higher value = less tangential motion at ground.
-    float velocity_damping = 0.01f;      // Higher value = less wobble and faster settling.
 };
 
 class XpbdSoftBodyScene : public Scene
@@ -46,11 +33,16 @@ private:
     void UpdateBodyMesh(SoftBody* body,
                         std::vector<VertexPC>& vertices,
                         MeshBuffer& mesh);
+    bool RebuildBallMesh();
     void UpdateBallMesh();
     void ResetSimulation();
     void ResetBall();
-    bool ApplyBallParameters();
+    bool ApplyParameters();
     SoftBody* CreateBall();
+    SoftBody* CreateBox();
+    void StartRecording();
+    void RecordMetrics();
+    void SaveMetrics();
 
     XpbdSoftBodyApi m_api;
     std::unique_ptr<ShaderProgram> m_shader;
@@ -59,16 +51,34 @@ private:
     std::unique_ptr<MeshBuffer> m_cubeMesh;
     std::unique_ptr<MeshBuffer> m_ballMesh;
     std::vector<VertexPC> m_cubeVertices;
+    // The ball is drawn unindexed (3 vertices per triangle) so the same buffer
+    // can carry flat (per-face) or smooth (per-node) normals.
     std::vector<XpbdSurfaceVertex> m_ballVertices;
-    std::vector<unsigned int> m_ballIndices;
+    std::vector<unsigned int> m_ballIndices;      // simulation triangles
+    std::vector<glm::vec3> m_ballNodeNormals;
     std::vector<SoftVec3> m_cubePositions;
     std::vector<SoftVec3> m_ballPositions;
     SoftWorld* m_world = nullptr;
     SoftBody* m_cube = nullptr;
     SoftBody* m_ball = nullptr;
-    XpbdBallParams m_ballParams;
+
+    XpbdBallParams m_ballParams = BulletPreset();
+    // Mesh settings of the ball that currently exists (UI edits need a reset).
+    int m_activeMeshType = 0;
+    int m_activeMeshResolution = 0;
+
     float m_accumulator = 0.0f;
+    float m_simTime = 0.0f;
+    int m_droppedFrames = 0;
     glm::vec3 m_playerPosition{0.0f, 3.0f, 10.0f};
     glm::vec3 m_moveDirection{0.0f};
     SoftWorldStats m_physicsStats{};
+
+    // Debug metrics logger.
+    bool m_recordMetrics = false;
+    float m_recordSeconds = 5.0f;
+    SoftBodyMetricsRecorder m_recorder;
+    std::vector<SoftVec3> m_boxScratch;
+    std::string m_metricsPath = "xpbd_metrics.csv";
+    std::string m_metricsStatus;
 };
