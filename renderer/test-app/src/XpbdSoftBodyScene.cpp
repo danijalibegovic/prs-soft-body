@@ -120,6 +120,37 @@ namespace
         }
         return changed;
     }
+
+    /// Logarithmic constraint-damping slider (0 = off) with the resulting
+    /// Macklin gamma for the given compliance shown in the tooltip.
+    bool ConstraintDampingSlider(const char* label, float* beta, float compliance, float h)
+    {
+        const bool changed = ImGui::SliderFloat(
+            label, beta, 0.0f, 10.0f, "%.2e",
+            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(
+                "XPBD constraint damping beta (Macklin et al. 2016), 0 = off.\n"
+                "Damps only motion along each link / the volume gradient, so free\n"
+                "fall and rigid motion are not slowed down.\n"
+                "gamma = compliance * beta / dt; for the edge links now: %.3f\n"
+                "(stiffer links need a larger beta for the same damping).",
+                compliance * *beta / std::max(h, 1e-6f));
+        }
+        return changed;
+    }
+
+    bool ShapeDampingSlider(const char* label, float* k)
+    {
+        const bool changed = ImGui::SliderFloat(label, k, 0.0f, 1.0f, "%.3f",
+                                                ImGuiSliderFlags_Logarithmic |
+                                                    ImGuiSliderFlags_AlwaysClamp);
+        HelpTooltip("Rigid-mode velocity damping (Mueller 2007, sec. 3.5), 0 = off.\n"
+                    "Per substep, each node's velocity moves this fraction towards the\n"
+                    "body's rigid motion (linear + angular). Depends on the substep count.");
+        return changed;
+    }
 }
 
 XpbdSoftBodyScene::~XpbdSoftBodyScene()
@@ -141,6 +172,14 @@ void XpbdSoftBodyScene::OnActivated()
             m_recordMetrics = true;
             m_metricsStatus = "Recording...";
         }
+        std::free(env_path);
+    }
+    // Optional box CSV path for scripted runs (default xpbd_box_metrics.csv).
+    env_path = nullptr;
+    if (_dupenv_s(&env_path, &env_length, "XPBD_BOX_METRICS_CSV") == 0 && env_path != nullptr)
+    {
+        if (env_path[0] != '\0')
+            m_boxMetricsPath = env_path;
         std::free(env_path);
     }
     ResetSimulation();
@@ -226,13 +265,21 @@ void XpbdSoftBodyScene::OnImGuiRender()
             ImGui::EndDisabled();
             ImGui::TreePop();
         }
+        if (ImGui::TreeNodeEx("Damping", 0))
+        {
+            changed |= ConstraintDampingSlider("Constraint damping", &m_ballParams.constraint_damping,
+                                               m_ballParams.edge_compliance, h);
+            changed |= ShapeDampingSlider("Shape damping", &m_ballParams.shape_damping);
+            ImGui::TreePop();
+        }
         if (ImGui::TreeNodeEx("Material and contacts", 0))
         {
             changed |= ImGui::SliderFloat("Mass (kg)", &m_ballParams.total_mass, 0.1f, 2.0f, "%.2f");
             changed |= ImGui::SliderFloat("Velocity damping", &m_ballParams.damping,
-                                          0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
-            HelpTooltip("Bullet kDP: v *= (1 - damping) per 1/60 s, split over substeps.\n"
-                        "Higher = less wobble, faster settling.");
+                                          0.0f, 0.1f, "%.5f", ImGuiSliderFlags_Logarithmic);
+            HelpTooltip("Global damping (Bullet kDP style): v *= (1 - damping) once per substep.\n"
+                        "Default 0.001 per substep = 0.005 per 1/60 s frame at 5 substeps.\n"
+                        "Also slows free fall; higher = less wobble, faster settling.");
             changed |= ImGui::SliderFloat("Friction (kDF)", &m_ballParams.friction, 0.0f, 2.0f, "%.2f");
             HelpTooltip("Contact friction. Ground: friction * ground friction;\n"
                         "ball-box: max of both bodies (Bullet rules).");
@@ -300,20 +347,120 @@ void XpbdSoftBodyScene::OnImGuiRender()
                                "Mesh changed: press Reset ball to apply");
     }
 
+    if (ImGui::CollapsingHeader("Box"))
+        DrawBoxPanel();
+
     if (ImGui::CollapsingHeader("Debug metrics"))
     {
         if (ImGui::Checkbox("Record CSV", &m_recordMetrics) && m_recordMetrics)
             StartRecording();
-        HelpTooltip("Resets the scene and logs ball metrics every physics step.\n"
+        HelpTooltip("Resets the scene and logs ball (and box) metrics every physics step.\n"
                     "Saved automatically after the duration below.");
+        ImGui::Checkbox("Log box too", &m_recordBox);
+        HelpTooltip("Second CSV for the box: time, com_y, bbox height, volume / rest volume,\n"
+                    "max speed, shape_error (rotation-invariant deformation).");
         ImGui::SliderFloat("Duration (s)", &m_recordSeconds, 1.0f, 30.0f, "%.0f");
         ImGui::Text("File: %s", m_metricsPath.c_str());
+        if (m_recordBox)
+            ImGui::Text("Box file: %s", m_boxMetricsPath.c_str());
         if (!m_recorder.Empty() && ImGui::Button("Save now"))
             SaveMetrics();
         if (!m_metricsStatus.empty())
             ImGui::TextWrapped("%s", m_metricsStatus.c_str());
     }
     ImGui::End();
+}
+
+void XpbdSoftBodyScene::DrawBoxPanel()
+{
+    const size_t node_count = m_cube != nullptr ? m_api.softBodyGetNodeCount(m_cube) : 0;
+    const size_t triangle_count = m_cube != nullptr ? m_api.softBodyGetFaceCount(m_cube) : 0;
+    ImGui::Text("Vertices: %zu  Triangles: %zu", node_count, triangle_count);
+    if (m_cube != nullptr)
+        ImGui::Text("Edge links: %zu  Bending links: %zu  Volume: 1 (%s)",
+                    m_api.softBodyGetEdgeConstraintCount(m_cube),
+                    m_api.softBodyGetBendingConstraintCount(m_cube),
+                    m_boxParams.enable_volume ? "on" : "off");
+    HelpTooltip("Bullet-like convex hull: 12 box edges + 6 face diagonals, no bending\n"
+                "links, one global volume constraint over the closed surface.");
+
+    const float h = m_ballParams.frame_timestep / std::max(1, m_ballParams.substeps);
+    const float mean_w = m_cube != nullptr ? m_api.softBodyGetMeanInverseMass(m_cube) : 0.0f;
+    const float link_reference = h * h * 2.0f * mean_w;
+    const float side = 2.0f * xpbd_scene::kBoxHalfExtent;
+    const float area = 6.0f * side * side;
+    const float volume_reference =
+        node_count > 0 ? h * h * mean_w * area * area / static_cast<float>(node_count) : 0.0f;
+
+    bool changed = false;
+    if (ImGui::TreeNodeEx("Box constraints", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        changed |= ComplianceSlider("Edge compliance##box", &m_boxParams.edge_compliance,
+                                    1e-8f, 1.0f, link_reference,
+                                    "18 links (box edges + face diagonals).\n"
+                                    "kLST 0.08 mapping: 2.81e-3 at 1/60 s, 1.12e-4 at 1/300 s.");
+        changed |= ImGui::Checkbox("Volume constraint##box", &m_boxParams.enable_volume);
+        HelpTooltip("Global XPBD volume constraint C = V - factor * V_rest.\n"
+                    "Our equivalent of Bullet's kPR = 12: keeps the box inflated and firm.");
+        ImGui::BeginDisabled(!m_boxParams.enable_volume);
+        changed |= ComplianceSlider("Box volume compliance", &m_boxParams.volume_compliance,
+                                    1e-10f, 1.0f, volume_reference,
+                                    "Global volume constraint of the closed box surface.");
+        changed |= ImGui::SliderFloat("Box pressure factor", &m_boxParams.volume_rest_scale,
+                                      0.5f, 1.5f, "%.3f");
+        HelpTooltip("Target volume = factor * rest volume. 1 = rest shape,\n"
+                    ">1 inflates (firmer, rounder), <1 deflates.");
+        ImGui::EndDisabled();
+        changed |= ImGui::SliderFloat("Pressure (kPR)##box", &m_boxParams.pressure,
+                                      0.0f, 100.0f, "%.1f");
+        HelpTooltip("Bullet kPR force (area * kPR / volume per node). The Bullet box uses 12;\n"
+                    "with the volume constraint on it is not needed (0).");
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx("Box damping", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        changed |= ConstraintDampingSlider("Constraint damping##box",
+                                           &m_boxParams.constraint_damping,
+                                           m_boxParams.edge_compliance, h);
+        changed |= ShapeDampingSlider("Shape damping##box", &m_boxParams.shape_damping);
+        changed |= ImGui::SliderFloat("Velocity damping##box", &m_boxParams.damping,
+                                      0.0f, 0.1f, "%.5f", ImGuiSliderFlags_Logarithmic);
+        HelpTooltip("Global damping: v *= (1 - damping) once per substep. Also slows the\n"
+                    "fall (0.01 lands ~0.4 s later). Default 0.0002 = Bullet kDP 0.001 per frame.");
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx("Box material and contacts", 0))
+    {
+        changed |= ImGui::SliderFloat("Mass (kg)##box", &m_boxParams.total_mass, 0.5f, 10.0f, "%.2f");
+        changed |= ImGui::SliderInt("Iterations / substep##box", &m_boxParams.solver_iterations, 1, 16);
+        changed |= ImGui::SliderFloat("Friction (kDF)##box", &m_boxParams.friction, 0.0f, 2.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Restitution##box", &m_boxParams.restitution, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Contact margin (m)##box", &m_boxParams.contact_margin,
+                                      0.0f, 0.2f, "%.3f");
+        changed |= ImGui::SliderFloat("Contact compliance##box", &m_boxParams.contact_compliance,
+                                      0.0f, 1e-2f, "%.2e", ImGuiSliderFlags_Logarithmic);
+        ImGui::TreePop();
+    }
+    if (changed && m_cube != nullptr && !ApplyParameters())
+        spdlog::error("[XPBD] Failed to apply box parameters");
+
+    ImGui::Separator();
+    if (ImGui::Button("Box defaults"))
+    {
+        m_boxParams = BoxPreset();
+        ResetSimulation();
+    }
+    HelpTooltip("Tuned box (resets the scene).");
+    ImGui::SameLine();
+    if (ImGui::Button("Old box"))
+    {
+        m_boxParams = LegacyBoxPreset();
+        ResetSimulation();
+    }
+    HelpTooltip("Box as before it got its own parameters (wobbly; resets the scene).");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset scene##box"))
+        ResetSimulation();
 }
 
 SoftBody* XpbdSoftBodyScene::CreateBall()
@@ -417,6 +564,14 @@ void XpbdSoftBodyScene::ResetSimulation()
     {
         std::vector<SoftVec3> positions(m_ballPositions);
         m_recorder.Begin(positions, m_ballIndices, m_ballParams.total_mass);
+        if (m_recordBox && m_cube != nullptr)
+        {
+            m_boxScratch.resize(m_api.softBodyGetNodeCount(m_cube));
+            std::vector<unsigned int> box_indices(m_api.softBodyGetFaceCount(m_cube) * 3);
+            m_api.softBodyCopyNodePositions(m_cube, m_boxScratch.data(), m_boxScratch.size());
+            m_api.softBodyCopyIndices(m_cube, box_indices.data(), box_indices.size());
+            m_boxRecorder.Begin(m_boxScratch, box_indices, m_boxParams.total_mass);
+        }
         RecordMetrics();
     }
 }
@@ -568,6 +723,8 @@ void XpbdSoftBodyScene::RecordMetrics()
     const float dt = m_recorder.Rows().empty() ? 0.0f : m_ballParams.frame_timestep;
     m_api.softBodyCopyNodePositions(m_ball, m_ballPositions.data(), m_ballPositions.size());
     m_recorder.Record(m_simTime, dt, m_ballPositions, box_top);
+    if (m_recordBox && m_cube != nullptr)
+        m_boxRecorder.Record(m_simTime, dt, m_boxScratch, 0.0f);
     if (m_simTime + 1e-4f >= m_recordSeconds)
     {
         SaveMetrics();
@@ -590,6 +747,24 @@ void XpbdSoftBodyScene::SaveMetrics()
                   m_recorder.Rows().size(), s.first_contact_time, s.max_compression,
                   s.final_height, s.final_width_x, s.final_width_z, s.final_volume_ratio);
     m_metricsStatus = buffer;
+    if (m_recordBox && !m_boxRecorder.Empty())
+    {
+        if (!m_boxRecorder.WriteCsv(m_boxMetricsPath))
+        {
+            m_metricsStatus += "\nCould not write " + m_boxMetricsPath;
+        }
+        else
+        {
+            const SoftBodyLandingSummary b =
+                AnalyzeLanding(m_boxRecorder.Rows(), m_boxRecorder.RestHeight());
+            std::snprintf(buffer, sizeof(buffer),
+                          "\nBox: landing %.2f s, max compression %.1f %%, oscillations %d, "
+                          "settled %.2f s after landing, peak strain %.1f %%",
+                          b.landing_time, 100.0f * b.max_compression, b.oscillations,
+                          b.settling_time, 100.0f * b.peak_shape_error);
+            m_metricsStatus += buffer;
+        }
+    }
     spdlog::info("[XPBD] Metrics: {}", m_metricsStatus);
 }
 

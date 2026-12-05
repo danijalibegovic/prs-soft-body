@@ -40,6 +40,7 @@ private:
     bool ApplyParameters();
     SoftBody* CreateBall();
     SoftBody* CreateBox();
+    void DrawBoxPanel();
     void StartRecording();
     void RecordMetrics();
     void SaveMetrics();
@@ -79,7 +80,10 @@ private:
     bool m_recordMetrics = false;
     float m_recordSeconds = 5.0f;
     SoftBodyMetricsRecorder m_recorder;
+    bool m_recordBox = true;
+    SoftBodyMetricsRecorder m_boxRecorder;
     std::vector<SoftVec3> m_boxScratch;
     std::string m_metricsPath = "xpbd_metrics.csv";
+    std::string m_boxMetricsPath = "xpbd_box_metrics.csv";
     std::string m_metricsStatus;
 };
