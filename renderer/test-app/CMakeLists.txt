@@ -12,11 +12,14 @@ add_executable(${PROJECT_NAME}
         src/XpbdSoftBodyApi.cpp
         src/XpbdSoftBodyScene.h
         src/XpbdSoftBodyScene.cpp
+        src/XpbdSceneConfig.h
+        src/SoftBodyMetrics.h
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
         RendererLib
         BulletSoftBodyAdapter
+        soft_body_xpbd_params
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
