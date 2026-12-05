@@ -59,10 +59,11 @@ FetchContent_Declare(glm
         GIT_SHALLOW    TRUE
 )
 
+# stb has no releases; pin a commit and fetch the tarball so a moving
+# 'master' shallow clone can't diverge and break the update step.
 FetchContent_Declare(stb
-        GIT_REPOSITORY https://github.com/nothings/stb.git
-        GIT_TAG        master
-        GIT_SHALLOW    TRUE
+        URL https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 FetchContent_Declare(imgui
