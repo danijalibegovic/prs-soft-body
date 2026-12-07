@@ -35,28 +35,41 @@ bool XpbdSoftBodyApi::Load()
     spdlog::error("[XPBD] Runtime loading is currently supported on Windows only");
     return false;
 #else
+#ifdef XPBD_ADAPTER_SOURCE_DLL
+    const std::filesystem::path path = XPBD_ADAPTER_SOURCE_DLL;
+    spdlog::info("[XPBD] Loading configured adapter {}", path.string());
+    return Load(path.wstring());
+#else
     const std::filesystem::path executable_directory = GetExecutableDirectory();
     const std::filesystem::path adjacent_paths[] = {
-        executable_directory / "libsoft_body_xpbd_adapter.dll",
-        executable_directory / "soft_body_xpbd_adapter.dll",
+        executable_directory / "soft_body_xpbd_adapter_Debug.dll",
+        executable_directory / "soft_body_xpbd_adapter_Release.dll",
     };
-    std::filesystem::path path = adjacent_paths[0];
     for (const auto& candidate : adjacent_paths)
     {
-        path = candidate;
-        spdlog::info("[XPBD] Looking for {}", path.string());
-        m_module = LoadLibraryW(path.c_str());
-        if (m_module != nullptr)
-            break;
+        spdlog::info("[XPBD] Looking for {}", candidate.string());
+        if (std::filesystem::exists(candidate) && Load(candidate.wstring()))
+            return true;
     }
-#ifdef XPBD_ADAPTER_SOURCE_DLL
-    if (m_module == nullptr)
-    {
-        path = XPBD_ADAPTER_SOURCE_DLL;
-        spdlog::info("[XPBD] Trying configured source DLL {}", path.string());
-        m_module = LoadLibraryW(path.c_str());
-    }
+    spdlog::error("[XPBD] No adapter DLL found next to the executable");
+    return false;
 #endif
+#endif
+}
+
+bool XpbdSoftBodyApi::Load(const std::wstring& path_string)
+{
+#ifndef _WIN32
+    (void)path_string;
+    return false;
+#else
+    const std::filesystem::path path = path_string;
+    if (m_module != nullptr)
+    {
+        FreeLibrary(m_module);
+        m_module = nullptr;
+    }
+    m_module = LoadLibraryW(path.c_str());
     if (m_module == nullptr)
     {
         const DWORD error = GetLastError();
@@ -74,6 +87,8 @@ bool XpbdSoftBodyApi::Load()
         m_module = nullptr; \
         return false; \
     }
+#define XPBD_LOAD_OPTIONAL(name) \
+    name = reinterpret_cast<decltype(name)>(GetProcAddress(m_module, #name));
 
     XPBD_LOAD(softWorldCreate)
     XPBD_LOAD(softWorldDestroy)
@@ -82,6 +97,7 @@ bool XpbdSoftBodyApi::Load()
     XPBD_LOAD(softWorldGetStats)
     XPBD_LOAD(softBodyCreateCloth)
     XPBD_LOAD(softBodyCreateSphere)
+    XPBD_LOAD(softBodySetSphereParameters)
     XPBD_LOAD(softBodyCreateCube)
     XPBD_LOAD(softBodyDestroy)
     XPBD_LOAD(softRigidBodyCreateSphere)
@@ -92,8 +108,21 @@ bool XpbdSoftBodyApi::Load()
     XPBD_LOAD(softBodyCopyNodePositions)
     XPBD_LOAD(softBodyCopyIndices)
 
+    XPBD_LOAD_OPTIONAL(softWorldSetSettings)
+    XPBD_LOAD_OPTIONAL(softWorldGetSettings)
+    XPBD_LOAD_OPTIONAL(softBodyCreateSphereEx)
+    XPBD_LOAD_OPTIONAL(softBodyCreateCubeEx)
+    XPBD_LOAD_OPTIONAL(softBodySetParams)
+    XPBD_LOAD_OPTIONAL(softBodyGetParams)
+    XPBD_LOAD_OPTIONAL(softBodyGetMeanInverseMass)
+    XPBD_LOAD_OPTIONAL(softBodyGetRestVolume)
+    XPBD_LOAD_OPTIONAL(softBodyGetEdgeConstraintCount)
+    XPBD_LOAD_OPTIONAL(softBodyGetBendingConstraintCount)
+
+#undef XPBD_LOAD_OPTIONAL
 #undef XPBD_LOAD
-    spdlog::info("[XPBD] Loaded {}", path.string());
+    spdlog::info("[XPBD] Loaded {} ({} API)", path.string(),
+                 HasExtendedApi() ? "extended" : "legacy");
     return true;
 #endif
 }

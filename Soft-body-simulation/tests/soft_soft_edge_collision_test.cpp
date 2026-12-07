@@ -23,10 +23,19 @@ int main()
 
     SoftBody* sphere = softBodyCreateSphere(
         world,
-        SoftVec3{0.85f, 4.0f, 0.0f},
+        // Centre past the box edge (x = 1.0): with friction a ball whose centre is
+        // still over the top face correctly stays on the box.
+        SoftVec3{1.15f, 4.0f, 0.0f},
         0.5f,
-        12,
-        1.0f
+        2,
+        1.0f,
+        1e-7f,
+        2e-5f,
+        1e-8f,
+        8,
+        0.12f,
+        0.35f,
+        0.01f
     );
 
     if (!cube || !sphere) {

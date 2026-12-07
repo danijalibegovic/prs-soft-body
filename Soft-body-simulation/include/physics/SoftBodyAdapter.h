@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include "soft_body/xpbd_params.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,11 +41,28 @@ SoftBody* softBodyCreateCloth(SoftWorld* world,
                               size_t segments_x,
                               size_t segments_y,
                               float total_mass);
+/// Creates a welded geodesic icosphere; frequency must be from 1 through 16.
 SoftBody* softBodyCreateSphere(SoftWorld* world,
                                SoftVec3 center,
                                float radius,
-                               size_t resolution,
-                               float total_mass);
+                               size_t frequency,
+                               float total_mass,
+                               float edge_compliance,
+                               float bending_compliance,
+                               float volume_compliance,
+                               size_t solver_iterations,
+                               float restitution,
+                               float ground_friction,
+                               float velocity_damping);
+int softBodySetSphereParameters(SoftBody* body,
+                                float total_mass,
+                                float edge_compliance,
+                                float bending_compliance,
+                                float volume_compliance,
+                                size_t solver_iterations,
+                                float restitution,
+                                float ground_friction,
+                                float velocity_damping);
 SoftBody* softBodyCreateCube(SoftWorld* world,
                              SoftVec3 center,
                              SoftVec3 half_extents,
@@ -56,6 +75,24 @@ SoftRigidBody* softRigidBodyCreateSphere(SoftWorld* world,
                                          float mass);
 void softRigidBodyDestroy(SoftRigidBody* body);
 int softRigidBodyGetPosition(const SoftRigidBody* body, SoftVec3* out_position);
+
+/* Extended API (see soft_body/xpbd_params.h). softWorldStep(world, dt) runs
+ * settings.substeps XPBD substeps of dt / substeps each. */
+int softWorldSetSettings(SoftWorld* world, const SoftWorldSettings* settings);
+int softWorldGetSettings(const SoftWorld* world, SoftWorldSettings* out_settings);
+SoftBody* softBodyCreateSphereEx(SoftWorld* world, const SoftSphereDesc* desc);
+/* Bullet-style soft box: 12 faces, 18 edge links, no bending links. */
+SoftBody* softBodyCreateCubeEx(SoftWorld* world,
+                               SoftVec3 center,
+                               SoftVec3 half_extents,
+                               const SoftBodyParams* params);
+int softBodySetParams(SoftBody* body, const SoftBodyParams* params);
+int softBodyGetParams(const SoftBody* body, SoftBodyParams* out_params);
+/* Sum of 1/m over particles divided by count (for compliance tooltips). */
+float softBodyGetMeanInverseMass(const SoftBody* body);
+float softBodyGetRestVolume(const SoftBody* body);
+size_t softBodyGetEdgeConstraintCount(const SoftBody* body);
+size_t softBodyGetBendingConstraintCount(const SoftBody* body);
 
 size_t softBodyGetNodeCount(const SoftBody* body);
 size_t softBodyGetFaceCount(const SoftBody* body);

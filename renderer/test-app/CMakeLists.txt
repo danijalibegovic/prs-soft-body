@@ -12,11 +12,14 @@ add_executable(${PROJECT_NAME}
         src/XpbdSoftBodyApi.cpp
         src/XpbdSoftBodyScene.h
         src/XpbdSoftBodyScene.cpp
+        src/XpbdSceneConfig.h
+        src/SoftBodyMetrics.h
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
         RendererLib
         BulletSoftBodyAdapter
+        soft_body_xpbd_params
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
@@ -35,6 +38,8 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 add_dependencies(${PROJECT_NAME} soft_body_xpbd_adapter)
 
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E rm -f
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/soft_body_xpbd_adapter.dll"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE:soft_body_xpbd_adapter>"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
