@@ -56,6 +56,8 @@ public:
     int solver_iterations = 10;
 
     void step(double dt);
+    void prepare_parallel_scratch();
+    void set_worksharing_region_active(bool active) noexcept;
 
     // Exposed for adapters that need to insert collision handling between
     // prediction, constraint solving, and velocity integration.
@@ -64,6 +66,15 @@ public:
     void update_velocities(double dt);
     void solve_volume_constraints(double dt);
     void solve_surface_volume_constraints(double dt);
+
+private:
+    std::vector<std::vector<std::size_t>> distance_constraint_colors_;
+    std::vector<std::vector<std::size_t>> volume_constraint_colors_;
+    std::vector<std::size_t> distance_constraint_topology_;
+    std::vector<std::size_t> volume_constraint_topology_;
+    std::vector<double> surface_delta_lambda_scratch_;
+    std::vector<char> surface_constraint_active_;
+    bool worksharing_region_active_ = false;
 };
 
 } // namespace soft_body

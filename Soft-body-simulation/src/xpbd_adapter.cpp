@@ -1,6 +1,7 @@
 
 #include "physics/SoftBodyAdapter.h"
 #include "soft_body/xpbd_solver.hpp"
+#include "constraint_coloring.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <omp.h>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -37,6 +40,7 @@ struct GroundContact {
     std::size_t particle = 0;
     double lambda = 0.0;
     double normal_velocity_before = 0.0;
+    bool active = false;
 };
 
 struct SoftContact {
@@ -145,6 +149,14 @@ struct SoftBody {
 
     std::vector<Vec3> normal_scratch;
     std::vector<GroundContact> ground_contacts;
+    std::vector<std::vector<std::size_t>> distance_constraint_colors;
+    std::vector<std::size_t> distance_constraint_topology;
+    double pressure_scale_scratch = 0.0;
+    bool pressure_active_scratch = false;
+    bool shape_damping_active_scratch = false;
+    Vec3 shape_center_scratch{};
+    Vec3 shape_velocity_scratch{};
+    Vec3 shape_omega_scratch{};
 };
 
 struct SoftRigidBody {
@@ -595,6 +607,16 @@ void applyParams(SoftBody& body, const SoftBodyParams& params, bool set_complian
 
 SoftBody* registerBody(SoftWorld* world, std::unique_ptr<SoftBody> body) {
     body->normal_scratch.resize(body->solver.particles.size());
+    body->ground_contacts.resize(body->solver.particles.size());
+    body->solver.prepare_parallel_scratch();
+    auto& constraints = body->solver.distance_constraints;
+    soft_body::detail::ensureConstraintColors<2>(
+        body->solver.particles.size(), constraints.size(),
+        [&constraints](std::size_t i) {
+            const auto& c = constraints[i];
+            return std::array<std::size_t, 2>{c.particle_a, c.particle_b};
+        },
+        body->distance_constraint_colors, body->distance_constraint_topology);
     SoftBody* result = body.release();
     world->bodies.push_back(result);
     return result;
@@ -656,29 +678,42 @@ SoftBodyParams bulletBoxParams(float total_mass) {
 // ---------------------------------------------------------------------------
 
 void applyPressure(SoftBody& body, double h) {
-    const double pressure = body.params.pressure;
-    if (pressure <= 0.0 || !body.is_closed)
-        return;
     auto& particles = body.solver.particles;
-    const auto& idx = body.triangle_indices;
-    const double volume = std::abs(closedMeshVolume(particles, idx));
-    if (volume < 1e-12)
-        return;
     auto& normals = body.normal_scratch;
-    std::fill(normals.begin(), normals.end(), Vec3{});
-    for (std::size_t i = 0; i + 2 < idx.size(); i += 3) {
-        const Vec3 n = (particles[idx[i + 1]].position - particles[idx[i]].position)
-                           .cross(particles[idx[i + 2]].position - particles[idx[i]].position);
-        for (int k = 0; k < 3; ++k)
-            normals[idx[i + k]] = normals[idx[i + k]] + n;
+#pragma omp single
+    {
+        body.pressure_active_scratch = false;
+        const double pressure = body.params.pressure;
+        if (pressure > 0.0 && body.is_closed) {
+            const auto& idx = body.triangle_indices;
+            const double volume = std::abs(closedMeshVolume(particles, idx));
+            if (volume >= 1e-12) {
+                std::fill(normals.begin(), normals.end(), Vec3{});
+                for (std::size_t i = 0; i + 2 < idx.size(); i += 3) {
+                    const Vec3 n =
+                        (particles[idx[i + 1]].position - particles[idx[i]].position)
+                            .cross(particles[idx[i + 2]].position -
+                                   particles[idx[i]].position);
+                    for (int k = 0; k < 3; ++k)
+                        normals[idx[i + k]] = normals[idx[i + k]] + n;
+                }
+                body.pressure_scale_scratch = pressure / volume;
+                body.pressure_active_scratch = true;
+            }
+        }
     }
-    const double scale = pressure / volume;
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        auto& p = particles[i];
-        const double len = normals[i].length();
+    if (!body.pressure_active_scratch)
+        return;
+    const auto particle_count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        auto& p = particles[index];
+        const double len = normals[index].length();
         if (p.inverse_mass == 0.0 || len < 1e-12)
             continue;
-        const Vec3 force = normals[i] * (body.rest_node_area[i] * scale / len);
+        const Vec3 force = normals[index] *
+            (body.rest_node_area[index] * body.pressure_scale_scratch / len);
         p.velocity = p.velocity + force * (p.inverse_mass * h);
     }
 }
@@ -688,72 +723,91 @@ void applyPressure(SoftBody& body, double h) {
 // substep; only deformation velocities are damped.
 void applyShapeDamping(SoftBody& body, double k) {
     auto& particles = body.solver.particles;
-    if (k <= 0.0 || particles.empty())
-        return;
-    double mass = 0.0;
-    Vec3 x_cm{}, v_cm{};
-    for (const auto& p : particles) {
-        if (p.inverse_mass <= 0.0)
-            continue;
-        const double m = 1.0 / p.inverse_mass;
-        mass += m;
-        x_cm = x_cm + p.position * m;
-        v_cm = v_cm + p.velocity * m;
-    }
-    if (mass <= 0.0)
-        return;
-    x_cm = x_cm / mass;
-    v_cm = v_cm / mass;
+#pragma omp single
+    {
+        body.shape_damping_active_scratch = false;
+        if (k > 0.0 && !particles.empty()) {
+            double mass = 0.0;
+            Vec3 x_cm{}, v_cm{};
+            for (const auto& p : particles) {
+                if (p.inverse_mass <= 0.0)
+                    continue;
+                const double m = 1.0 / p.inverse_mass;
+                mass += m;
+                x_cm = x_cm + p.position * m;
+                v_cm = v_cm + p.velocity * m;
+            }
+            if (mass > 0.0) {
+                x_cm = x_cm / mass;
+                v_cm = v_cm / mass;
 
-    // Angular momentum L and inertia tensor I (symmetric, upper triangle).
-    Vec3 L{};
-    double ixx = 0, iyy = 0, izz = 0, ixy = 0, ixz = 0, iyz = 0;
-    for (const auto& p : particles) {
+                Vec3 L{};
+                double ixx = 0, iyy = 0, izz = 0, ixy = 0, ixz = 0, iyz = 0;
+                for (const auto& p : particles) {
+                    if (p.inverse_mass <= 0.0)
+                        continue;
+                    const double m = 1.0 / p.inverse_mass;
+                    const Vec3 r = p.position - x_cm;
+                    L = L + r.cross(p.velocity) * m;
+                    ixx += m * (r.y * r.y + r.z * r.z);
+                    iyy += m * (r.x * r.x + r.z * r.z);
+                    izz += m * (r.x * r.x + r.y * r.y);
+                    ixy -= m * r.x * r.y;
+                    ixz -= m * r.x * r.z;
+                    iyz -= m * r.y * r.z;
+                }
+                const double c00 = iyy * izz - iyz * iyz;
+                const double c01 = ixz * iyz - ixy * izz;
+                const double c02 = ixy * iyz - ixz * iyy;
+                const double det = ixx * c00 + ixy * c01 + ixz * c02;
+                Vec3 omega{};
+                if (std::abs(det) > 1e-12) {
+                    const double c11 = ixx * izz - ixz * ixz;
+                    const double c12 = ixy * ixz - ixx * iyz;
+                    const double c22 = ixx * iyy - ixy * ixy;
+                    omega = Vec3{c00 * L.x + c01 * L.y + c02 * L.z,
+                                 c01 * L.x + c11 * L.y + c12 * L.z,
+                                 c02 * L.x + c12 * L.y + c22 * L.z} / det;
+                }
+                body.shape_center_scratch = x_cm;
+                body.shape_velocity_scratch = v_cm;
+                body.shape_omega_scratch = omega;
+                body.shape_damping_active_scratch = true;
+            }
+        }
+    }
+
+    if (!body.shape_damping_active_scratch)
+        return;
+    const auto particle_count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+        auto& p = particles[static_cast<std::size_t>(i)];
         if (p.inverse_mass <= 0.0)
             continue;
-        const double m = 1.0 / p.inverse_mass;
-        const Vec3 r = p.position - x_cm;
-        L = L + r.cross(p.velocity) * m;
-        ixx += m * (r.y * r.y + r.z * r.z);
-        iyy += m * (r.x * r.x + r.z * r.z);
-        izz += m * (r.x * r.x + r.y * r.y);
-        ixy -= m * r.x * r.y;
-        ixz -= m * r.x * r.z;
-        iyz -= m * r.y * r.z;
-    }
-    // omega = I^-1 L via the adjugate.
-    const double c00 = iyy * izz - iyz * iyz;
-    const double c01 = ixz * iyz - ixy * izz;
-    const double c02 = ixy * iyz - ixz * iyy;
-    const double det = ixx * c00 + ixy * c01 + ixz * c02;
-    Vec3 omega{};
-    if (std::abs(det) > 1e-12) {
-        const double c11 = ixx * izz - ixz * ixz;
-        const double c12 = ixy * ixz - ixx * iyz;
-        const double c22 = ixx * iyy - ixy * ixy;
-        omega = Vec3{c00 * L.x + c01 * L.y + c02 * L.z,
-                     c01 * L.x + c11 * L.y + c12 * L.z,
-                     c02 * L.x + c12 * L.y + c22 * L.z} / det;
-    }
-    for (auto& p : particles) {
-        if (p.inverse_mass <= 0.0)
-            continue;
-        const Vec3 rigid = v_cm + omega.cross(p.position - x_cm);
+        const Vec3 rigid = body.shape_velocity_scratch +
+            body.shape_omega_scratch.cross(p.position - body.shape_center_scratch);
         p.velocity = p.velocity + (rigid - p.velocity) * k;
     }
 }
 
 void generateGroundContacts(SoftBody& body, double h) {
-    body.ground_contacts.clear();
     const double margin = body.params.contact_margin;
     const auto& particles = body.solver.particles;
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        const auto& p = particles[i];
+    const auto particle_count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        const auto& p = particles[index];
+        auto& contact = body.ground_contacts[index];
+        contact.particle = index;
+        contact.lambda = 0.0;
+        contact.normal_velocity_before = p.velocity.y;
+        contact.active = false;
         if (p.inverse_mass == 0.0)
             continue;
         const double slack = std::abs(p.velocity.y) * h + 1e-4;
-        if (p.position.y < margin + slack)
-            body.ground_contacts.push_back({i, 0.0, p.velocity.y});
+        contact.active = p.position.y < margin + slack;
     }
 }
 
@@ -761,7 +815,12 @@ void solveGroundContacts(SoftBody& body, double h, double mu) {
     const double margin = body.params.contact_margin;
     const double alpha = body.params.contact_compliance / (h * h);
     auto& particles = body.solver.particles;
-    for (auto& c : body.ground_contacts) {
+    const auto contact_count = static_cast<std::ptrdiff_t>(body.ground_contacts.size());
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t i = 0; i < contact_count; ++i) {
+        auto& c = body.ground_contacts[static_cast<std::size_t>(i)];
+        if (!c.active)
+            continue;
         auto& p = particles[c.particle];
         const double w = p.inverse_mass;
         const double C = p.position.y - margin;
@@ -787,7 +846,12 @@ void solveGroundContacts(SoftBody& body, double h, double mu) {
 void groundContactVelocities(SoftBody& body, double h, double mu, double gravity) {
     auto& particles = body.solver.particles;
     const double e = body.params.restitution;
-    for (const auto& c : body.ground_contacts) {
+    const auto contact_count = static_cast<std::ptrdiff_t>(body.ground_contacts.size());
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t i = 0; i < contact_count; ++i) {
+        const auto& c = body.ground_contacts[static_cast<std::size_t>(i)];
+        if (!c.active)
+            continue;
         if (c.lambda <= 0.0)
             continue;
         auto& p = particles[c.particle];
@@ -993,34 +1057,45 @@ void softContactVelocities(SoftWorld* world, double h, double gravity) {
     }
 }
 
-void solveDistanceRange(soft_body::XPBDSolver& solver, std::size_t begin, std::size_t end,
-                        double h) {
+void solveDistanceRange(SoftBody& body, std::size_t begin, std::size_t end, double h) {
+    auto& solver = body.solver;
     auto& particles = solver.particles;
+    auto& constraints = solver.distance_constraints;
+    if (end > constraints.size())
+        throw std::out_of_range("Invalid distance constraint range");
     const double inv_h2 = 1.0 / (h * h);
-    for (std::size_t i = begin; i < end; ++i) {
-        auto& c = solver.distance_constraints[i];
-        auto& a = particles[c.particle_a];
-        auto& b = particles[c.particle_b];
-        const Vec3 delta = a.position - b.position;
-        const double length = delta.length();
-        if (length < 1e-12)
-            continue;
-        const double w = a.inverse_mass + b.inverse_mass;
-        const double alpha = c.compliance * inv_h2;
-        // Macklin et al. 2016 constraint damping, gamma = alpha~ * beta~ / h.
-        const double gamma = c.compliance * c.damping / h;
-        const double denominator = (1.0 + gamma) * w + alpha;
-        if (denominator < 1e-12)
-            continue;
-        const double C = length - c.rest_length;
-        const Vec3 g = delta / length;
-        const double rate = gamma > 0.0
-            ? g.dot((a.position - a.previous_position) - (b.position - b.previous_position))
-            : 0.0;
-        const double dl = (-C - alpha * c.lambda - gamma * rate) / denominator;
-        c.lambda += dl;
-        a.position = a.position + g * (a.inverse_mass * dl);
-        b.position = b.position - g * (b.inverse_mass * dl);
+    for (const auto& color : body.distance_constraint_colors) {
+#pragma omp for schedule(static)
+        for (std::ptrdiff_t j = 0;
+             j < static_cast<std::ptrdiff_t>(color.size()); ++j) {
+            const std::size_t constraint_index =
+                color[static_cast<std::size_t>(j)];
+            if (constraint_index < begin || constraint_index >= end)
+                continue;
+            auto& c = constraints[constraint_index];
+            auto& a = particles[c.particle_a];
+            auto& b = particles[c.particle_b];
+            const Vec3 delta = a.position - b.position;
+            const double length = delta.length();
+            if (length < 1e-12)
+                continue;
+            const double w = a.inverse_mass + b.inverse_mass;
+            const double alpha = c.compliance * inv_h2;
+            const double gamma = c.compliance * c.damping / h;
+            const double denominator = (1.0 + gamma) * w + alpha;
+            if (denominator < 1e-12)
+                continue;
+            const double C = length - c.rest_length;
+            const Vec3 g = delta / length;
+            const double rate = gamma > 0.0
+                ? g.dot((a.position - a.previous_position) -
+                        (b.position - b.previous_position))
+                : 0.0;
+            const double dl = (-C - alpha * c.lambda - gamma * rate) / denominator;
+            c.lambda += dl;
+            a.position = a.position + g * (a.inverse_mass * dl);
+            b.position = b.position - g * (b.inverse_mass * dl);
+        }
     }
 }
 
@@ -1112,91 +1187,132 @@ void substep(SoftWorld* world, double h, double& predict_s, double& constraint_s
         return std::chrono::duration<double>(b - a).count();
     };
     const auto t0 = clock::now();
-
-    for (SoftBody* body : world->bodies) {
-        for (auto& c : body->solver.distance_constraints)
-            c.lambda = 0.0;
-        for (auto& c : body->solver.volume_constraints)
-            c.lambda = 0.0;
-        for (auto& c : body->solver.surface_volume_constraints)
-            c.lambda = 0.0;
-        applyPressure(*body, h);
-        body->solver.predict_positions(h);
-    }
-    for (SoftRigidBody* body : world->rigid_bodies) {
-        body->previous_position = body->position;
-        if (body->mass == 0.0)
-            continue;
-        body->velocity = body->velocity + world->gravity * h;
-        body->position = body->position + body->velocity * h;
-        if (body->position.y < body->radius) {
-            body->position.y = body->radius;
-            if (body->velocity.y < 0.0)
-                body->velocity.y = 0.0;
-        }
-    }
-    const auto t1 = clock::now();
-
-    for (SoftBody* body : world->bodies)
-        generateGroundContacts(*body, h);
-    generateSoftContacts(world);
-    const auto t2 = clock::now();
-
     int max_iterations = 0;
-    for (SoftBody* body : world->bodies)
+    std::size_t max_particles = 0;
+    for (SoftBody* body : world->bodies) {
         max_iterations = std::max(max_iterations, body->solver.solver_iterations);
+        max_particles = std::max(max_particles, body->solver.particles.size());
+    }
+    for (SoftBody* body : world->bodies)
+        body->solver.set_worksharing_region_active(true);
+
     const double ground_friction = world->settings.ground_friction;
-    for (int iteration = 0; iteration < max_iterations; ++iteration) {
-        for (SoftBody* body : world->bodies)
-            solveGroundContacts(*body, h, body->params.friction * ground_friction);
-        solveSoftContacts(world, h);
+    clock::time_point t1{}, t2{}, t3{}, t4{}, t5{};
+#pragma omp parallel if(max_particles > 1024)
+    {
         for (SoftBody* body : world->bodies) {
-            if (iteration >= body->solver.solver_iterations)
+#pragma omp single
+            {
+                for (auto& c : body->solver.distance_constraints)
+                    c.lambda = 0.0;
+                for (auto& c : body->solver.volume_constraints)
+                    c.lambda = 0.0;
+                for (auto& c : body->solver.surface_volume_constraints)
+                    c.lambda = 0.0;
+            }
+            applyPressure(*body, h);
+            body->solver.predict_positions(h);
+        }
+
+#pragma omp single
+        {
+            for (SoftRigidBody* body : world->rigid_bodies) {
+                body->previous_position = body->position;
+                if (body->mass == 0.0)
+                    continue;
+                body->velocity = body->velocity + world->gravity * h;
+                body->position = body->position + body->velocity * h;
+                if (body->position.y < body->radius) {
+                    body->position.y = body->radius;
+                    if (body->velocity.y < 0.0)
+                        body->velocity.y = 0.0;
+                }
+            }
+            t1 = clock::now();
+        }
+
+        for (SoftBody* body : world->bodies)
+            generateGroundContacts(*body, h);
+#pragma omp single
+        {
+            generateSoftContacts(world);
+            t2 = clock::now();
+        }
+
+        for (int iteration = 0; iteration < max_iterations; ++iteration) {
+            for (SoftBody* body : world->bodies)
+                solveGroundContacts(*body, h, body->params.friction * ground_friction);
+#pragma omp single
+            {
+                solveSoftContacts(world, h);
+            }
+            for (SoftBody* body : world->bodies) {
+                if (iteration >= body->solver.solver_iterations)
+                    continue;
+                const std::size_t end = body->params.enable_bending
+                    ? body->solver.distance_constraints.size()
+                    : body->edge_constraint_count;
+                solveDistanceRange(*body, 0, end, h);
+                body->solver.solve_volume_constraints(h);
+                if (body->params.enable_volume)
+                    body->solver.solve_surface_volume_constraints(h);
+            }
+        }
+
+#pragma omp single
+        {
+            t3 = clock::now();
+            resolveSphereMeshContacts(world);
+            for (SoftRigidBody* body : world->rigid_bodies) {
+                if (body->mass == 0.0) {
+                    body->velocity = {0.0, 0.0, 0.0};
+                    continue;
+                }
+                body->velocity = (body->position - body->previous_position) / h;
+                if (body->position.y <= body->radius + 1e-8 &&
+                    body->velocity.y < 0.0)
+                    body->velocity.y = 0.0;
+            }
+            t4 = clock::now();
+        }
+
+        const double gravity = world->gravity.y;
+        for (SoftBody* body : world->bodies) {
+            body->solver.update_velocities(h);
+            groundContactVelocities(
+                *body, h, body->params.friction * ground_friction, gravity);
+        }
+#pragma omp single
+        {
+            softContactVelocities(world, h, gravity);
+        }
+
+        for (SoftBody* body : world->bodies) {
+            applyShapeDamping(*body, body->params.shape_damping);
+            if (body->params.damping <= 0.0f)
                 continue;
-            const std::size_t end = body->params.enable_bending
-                ? body->solver.distance_constraints.size()
-                : body->edge_constraint_count;
-            solveDistanceRange(body->solver, 0, end, h);
-            body->solver.solve_volume_constraints(h);
-            if (body->params.enable_volume)
-                body->solver.solve_surface_volume_constraints(h);
+            const double factor = 1.0 - static_cast<double>(body->params.damping);
+            auto& particles = body->solver.particles;
+            const auto particle_count =
+                static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp for schedule(static)
+            for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+                auto& p = particles[static_cast<std::size_t>(i)];
+                p.velocity = p.velocity * factor;
+            }
+        }
+
+#pragma omp single
+        {
+            t5 = clock::now();
+            predict_s += seconds(t0, t1);
+            collision_s += seconds(t1, t2) + seconds(t3, t4);
+            constraint_s += seconds(t2, t3);
+            update_s += seconds(t4, t5);
         }
     }
-    const auto t3 = clock::now();
-
-    resolveSphereMeshContacts(world);
-    for (SoftRigidBody* body : world->rigid_bodies) {
-        if (body->mass == 0.0) {
-            body->velocity = {0.0, 0.0, 0.0};
-            continue;
-        }
-        body->velocity = (body->position - body->previous_position) / h;
-        if (body->position.y <= body->radius + 1e-8 && body->velocity.y < 0.0)
-            body->velocity.y = 0.0;
-    }
-    const auto t4 = clock::now();
-
-    const double gravity = world->gravity.y;
-    for (SoftBody* body : world->bodies) {
-        body->solver.update_velocities(h);
-        groundContactVelocities(*body, h, body->params.friction * ground_friction, gravity);
-    }
-    softContactVelocities(world, h, gravity);
-    for (SoftBody* body : world->bodies) {
-        applyShapeDamping(*body, body->params.shape_damping);
-        if (body->params.damping <= 0.0f)
-            continue;
-        // Bullet kDP style, applied once per substep.
-        const double factor = 1.0 - static_cast<double>(body->params.damping);
-        for (auto& p : body->solver.particles)
-            p.velocity = p.velocity * factor;
-    }
-    const auto t5 = clock::now();
-
-    predict_s += seconds(t0, t1);
-    collision_s += seconds(t1, t2) + seconds(t3, t4);
-    constraint_s += seconds(t2, t3);
-    update_s += seconds(t4, t5);
+    for (SoftBody* body : world->bodies)
+        body->solver.set_worksharing_region_active(false);
 }
 
 } // namespace

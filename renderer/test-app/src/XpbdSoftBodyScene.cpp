@@ -162,26 +162,19 @@ XpbdSoftBodyScene::~XpbdSoftBodyScene()
 void XpbdSoftBodyScene::OnActivated()
 {
     // Scripted runs: XPBD_METRICS_CSV=<path> records metrics on activation.
-    char* env_path = nullptr;
-    size_t env_length = 0;
-    if (_dupenv_s(&env_path, &env_length, "XPBD_METRICS_CSV") == 0 && env_path != nullptr)
+    if (const char* env_path = std::getenv("XPBD_METRICS_CSV"); env_path != nullptr && env_path[0] != '\0')
     {
-        if (env_path[0] != '\0')
-        {
-            m_metricsPath = env_path;
-            m_recordMetrics = true;
-            m_metricsStatus = "Recording...";
-        }
-        std::free(env_path);
+        m_metricsPath = env_path;
+        m_recordMetrics = true;
+        m_metricsStatus = "Recording...";
     }
+
     // Optional box CSV path for scripted runs (default xpbd_box_metrics.csv).
-    env_path = nullptr;
-    if (_dupenv_s(&env_path, &env_length, "XPBD_BOX_METRICS_CSV") == 0 && env_path != nullptr)
+    if (const char* box_env_path = std::getenv("XPBD_BOX_METRICS_CSV"); box_env_path != nullptr && box_env_path[0] != '\0')
     {
-        if (env_path[0] != '\0')
-            m_boxMetricsPath = env_path;
-        std::free(env_path);
+        m_boxMetricsPath = box_env_path;
     }
+
     ResetSimulation();
 }
 
@@ -308,7 +301,7 @@ void XpbdSoftBodyScene::OnImGuiRender()
             if (m_ballParams.mesh_type == SOFT_SPHERE_MESH_ICOSPHERE)
                 ImGui::SliderInt("Frequency", &m_ballParams.mesh_resolution, 1, 16);
             else
-                ImGui::SliderInt("Resolution (nodes - 3)", &m_ballParams.mesh_resolution, 16, 1024);
+                ImGui::SliderInt("Resolution (nodes - 3)", &m_ballParams.mesh_resolution, 16, 4096);
             const bool mesh_dirty = m_ballParams.mesh_type != m_activeMeshType ||
                                     m_ballParams.mesh_resolution != m_activeMeshResolution;
             if (mesh_dirty)

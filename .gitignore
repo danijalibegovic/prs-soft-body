@@ -6,3 +6,15 @@
 
 # Local ImGui settings
 /imgui.ini
+
+.vscode
+
+# Intel VTune Profiler
+*.vtune
+*.vtuneproj
+r[0-9][0-9][0-9]*/
+vtune*/
+VTune*/
+*.tb6
+*.tb7
+*.pwr

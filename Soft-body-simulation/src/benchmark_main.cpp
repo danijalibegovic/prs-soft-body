@@ -129,11 +129,13 @@ int main() {
                "warmup_steps,measured_steps,total_ms,"
                "average_ms,steps_per_second\n";
 
-        std::cout << "Serial CPU XPBD benchmark\n";
+        std::cout << "OpenMP CPU XPBD benchmark\n";
         std::cout << "-------------------------\n";
 
         for (const std::string shape : {"cloth", "sphere"}) {
-            for (std::size_t resolution : {8, 16, 24}) {
+            for (std::size_t resolution : {8, 16, 24, 48, 64}) {
+                if (shape == "sphere" && resolution > 24)
+                    continue;
                 std::cout
                     << "Running " << shape
                     << " resolution=" << resolution
@@ -143,7 +145,7 @@ int main() {
                     run_benchmark(shape, resolution);
 
                 csv << std::fixed << std::setprecision(6)
-                    << "XPBD_SERIAL_CPU,"
+                    << "XPBD_OPENMP_CPU,"
                     << shape << ','
                     << resolution << ','
                     << result.nodes << ','

@@ -304,12 +304,12 @@ the behavior is invalid.
 The benchmark keeps scalar and auto-vectorized implementations separate so
 that generated code and performance can be compared rather than assumed.
 
-## 3.5 `#pragma omp simd`
+## 3.5 OpenMP SIMD and XPBD parallelism
 
-The OpenMP directive used by this project is `#pragma omp simd`. It requests
-SIMD vectorization of loop iterations.
+The benchmark's SIMD variant uses `#pragma omp simd` to request SIMD
+vectorization of loop iterations.
 
-It does **not**:
+An `omp simd` directive does **not**:
 
 - create a worker team;
 - distribute iterations across CPU cores;
@@ -317,8 +317,13 @@ It does **not**:
 - behave like `#pragma omp parallel for`.
 
 An `omp simd` kernel is still one CPU thread using multiple vector lanes when
-the compiler honors the directive. This distinction is essential to the
-benchmark’s terminology and results.
+the compiler honors the directive. The XPBD runtime uses one OpenMP parallel
+region per substep and work-sharing loops for independent particle updates and
+colored constraint batches. It stays serial for meshes with at most 1,024
+particles. Distance and volume constraints are grouped so constraints in one
+batch do not share particles, while globally coupled surface-volume and
+soft-contact corrections remain ordered where necessary. The XPBD benchmark
+includes cloth resolutions 48 and 64 to measure larger workloads.
 
 ## 3.6 Explicit AVX2
 
