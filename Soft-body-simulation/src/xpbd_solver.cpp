@@ -8,13 +8,15 @@
 namespace soft_body {
 
 void XPBDSolver::predict_positions(double dt) {
+    const Vec3 gravity_dt = gravity * dt;
+
     for (auto& p : particles) {
         p.previous_position = p.position;
 
         if (p.inverse_mass == 0.0)
             continue;
 
-        p.velocity = p.velocity + gravity * dt;
+        p.velocity = p.velocity + gravity_dt;
         p.position = p.position + p.velocity * dt;
     }
 }
@@ -90,10 +92,12 @@ void XPBDSolver::solve_volume_constraints(double dt) {
         Vec3 e2 = p2.position - p0.position;
         Vec3 e3 = p3.position - p0.position;
 
-        double volume = e1.dot(e2.cross(e3)) / 6.0;
+        const Vec3 cross23 = e2.cross(e3);
+
+        double volume = e1.dot(cross23) / 6.0;
         double C = volume - c.rest_volume;
 
-        Vec3 g1 = e2.cross(e3) / 6.0;
+        Vec3 g1 = cross23 / 6.0;
         Vec3 g2 = e3.cross(e1) / 6.0;
         Vec3 g3 = e1.cross(e2) / 6.0;
         Vec3 g0 = (g1 + g2 + g3) * (-1.0);

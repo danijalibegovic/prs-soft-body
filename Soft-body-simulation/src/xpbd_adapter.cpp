@@ -831,8 +831,14 @@ bool pointNearBounds(const Vec3& p, const BodyBounds& b, double r) {
 // Bullet VF_SS: nodes of one body against faces of the other, both orders.
 void generateSoftContacts(SoftWorld* world) {
     world->soft_contacts.clear();
+
     const std::size_t count = world->bodies.size();
+
+    if (count < 2)
+        return;
+
     std::vector<BodyBounds> bounds(count);
+
     for (std::size_t i = 0; i < count; ++i) {
         if (!world->bodies[i]->solver.particles.empty())
             bounds[i] = computeBounds(*world->bodies[i]);
