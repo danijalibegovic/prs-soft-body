@@ -41,6 +41,14 @@ SoftBody* softBodyCreateCloth(SoftWorld* world,
                               size_t segments_x,
                               size_t segments_y,
                               float total_mass);
+/* Creates the same cloth mesh in the horizontal XZ plane, with origin.y as its height. */
+SoftBody* softBodyCreateClothHorizontal(SoftWorld* world,
+                                       SoftVec3 origin,
+                                       float width,
+                                       float height,
+                                       size_t segments_x,
+                                       size_t segments_y,
+                                       float total_mass);
 /// Creates a welded geodesic icosphere; frequency must be from 1 through 16.
 SoftBody* softBodyCreateSphere(SoftWorld* world,
                                SoftVec3 center,
@@ -88,6 +96,8 @@ SoftBody* softBodyCreateCubeEx(SoftWorld* world,
                                const SoftBodyParams* params);
 int softBodySetParams(SoftBody* body, const SoftBodyParams* params);
 int softBodyGetParams(const SoftBody* body, SoftBodyParams* out_params);
+/* Pin at the current position; unpin restores the node's mass-derived inverse mass. */
+int softBodySetNodePinned(SoftBody* body, size_t node_index, int pinned);
 /* Sum of 1/m over particles divided by count (for compliance tooltips). */
 float softBodyGetMeanInverseMass(const SoftBody* body);
 float softBodyGetRestVolume(const SoftBody* body);

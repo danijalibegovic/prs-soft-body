@@ -8,6 +8,7 @@ project(soft_body_simulation
 
 include(CTest)
 include(GNUInstallDirs)
+find_package(OpenMP REQUIRED)
 
 option(SOFT_BODY_BUILD_BENCHMARK "Build the benchmark executable" ON)
 option(SOFT_BODY_BUILD_TESTS "Build the test suite" ${BUILD_TESTING})
@@ -40,6 +41,7 @@ add_library(soft_body_xpbd SHARED
     src/xpbd_solver.cpp
     src/soft_body_api.cpp
 )
+target_link_libraries(soft_body_xpbd PUBLIC OpenMP::OpenMP_CXX)
 
 target_compile_features(soft_body_xpbd PUBLIC cxx_std_20)
 
@@ -81,7 +83,9 @@ target_include_directories(soft_body_xpbd_adapter PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(soft_body_xpbd_adapter PUBLIC soft_body_xpbd_params)
+target_link_libraries(soft_body_xpbd_adapter
+    PUBLIC soft_body_xpbd_params OpenMP::OpenMP_CXX
+)
 
 set_target_properties(soft_body_xpbd_adapter PROPERTIES
     CXX_EXTENSIONS OFF
@@ -100,6 +104,7 @@ endif()
 add_library(soft_body::core ALIAS soft_body_core)
 
 target_compile_features(soft_body_core PUBLIC cxx_std_20)
+target_link_libraries(soft_body_core PUBLIC OpenMP::OpenMP_CXX)
 
 target_include_directories(soft_body_core
     PUBLIC
@@ -144,7 +149,9 @@ if(SOFT_BODY_BUILD_BENCHMARK)
         soft_body_benchmark PRIVATE
         ${PROJECT_SOURCE_DIR}/include
     )
-    target_link_libraries(soft_body_benchmark PRIVATE soft_body_xpbd_params)
+    target_link_libraries(soft_body_benchmark
+        PRIVATE soft_body_xpbd_params OpenMP::OpenMP_CXX
+    )
     target_compile_definitions(
         soft_body_benchmark PRIVATE SOFT_BODY_BENCHMARK_PHASE_TIMINGS
     )
@@ -305,7 +312,9 @@ if(TARGET xpbd_adapter_test)
     add_executable(xpbd_collision_test tests/xpbd_collision_test.cpp
         src/xpbd_adapter.cpp src/xpbd_solver.cpp)
     target_include_directories(xpbd_collision_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-    target_link_libraries(xpbd_collision_test PRIVATE soft_body_xpbd_params)
+    target_link_libraries(xpbd_collision_test
+        PRIVATE soft_body_xpbd_params OpenMP::OpenMP_CXX
+    )
     target_compile_features(xpbd_collision_test PRIVATE cxx_std_20)
     soft_body_apply_native_optimizations(xpbd_collision_test)
     add_test(NAME xpbd_collision_test COMMAND xpbd_collision_test)

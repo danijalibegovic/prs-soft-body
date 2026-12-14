@@ -444,10 +444,18 @@ RenderQueueFrameStats RenderQueue::Flush(SubmissionContext & /*current*/)
             }
         }
 
+        const bool restoreCulling = item.flags.doubleSided && glIsEnabled(GL_CULL_FACE);
+        if (item.flags.doubleSided)
+            glDisable(GL_CULL_FACE);
+
         if (item.meshMulti)
         {
             if (item.subMeshIndex >= item.meshMulti->SubMeshCount())
+            {
+                if (restoreCulling)
+                    glEnable(GL_CULL_FACE);
                 continue;
+            }
             // Guard: if this submesh has no tangent data (no UV channel), disable
             // normal map sampling so the TBN is never applied on bad geometry.
             if (activeShader)
@@ -468,6 +476,9 @@ RenderQueueFrameStats RenderQueue::Flush(SubmissionContext & /*current*/)
             ++stats.drawCallCount;
             stats.approxTriangleCount += ApproxTriangleCount(item);
         }
+
+        if (restoreCulling)
+            glEnable(GL_CULL_FACE);
     }
 
     // Restore fill mode so the next frame starts clean.

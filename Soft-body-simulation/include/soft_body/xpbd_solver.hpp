@@ -10,6 +10,12 @@
 
 namespace soft_body {
 
+enum class ParallelMode : std::uint8_t {
+    Serial,
+    IntraBody,
+    InterBody
+};
+
 struct DistanceConstraint {
     std::uint32_t particle_a;
     std::uint32_t particle_b;
@@ -68,6 +74,8 @@ public:
 
     int solver_iterations = 10;
 
+    void set_parallel_mode(ParallelMode mode);
+    ParallelMode parallel_mode() const;
     void add_particle(const Particle& particle);
     void set_particles(std::initializer_list<Particle> new_particles);
     void prepare_distance_coloring();
@@ -87,6 +95,7 @@ public:
     void solve_surface_volume_constraints(double dt);
 
 private:
+    ParallelMode parallel_mode_ = ParallelMode::Serial;
     bool has_distance_damping_ = false;
     std::size_t colored_particle_count_ = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> distance_color_offsets_;
@@ -100,6 +109,7 @@ private:
     std::vector<std::size_t> color_counts_;
     std::vector<std::size_t> color_write_offsets_;
     std::vector<DistanceConstraint> distance_reorder_scratch_;
+    std::vector<Vec3> surface_volume_thread_scratch_;
 };
 
 } // namespace soft_body

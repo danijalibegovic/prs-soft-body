@@ -6,10 +6,10 @@ set(CMAKE_CXX_STANDARD 20)
 # Test application executable
 add_executable(${PROJECT_NAME}
         src/main.cpp
-        src/BulletSoftBodyScene.h
-        src/BulletSoftBodyScene.cpp
         src/XpbdSoftBodyApi.h
         src/XpbdSoftBodyApi.cpp
+        src/XpbdClothScene.h
+        src/XpbdClothScene.cpp
         src/XpbdSoftBodyScene.h
         src/XpbdSoftBodyScene.cpp
         src/XpbdSceneConfig.h
@@ -18,7 +18,6 @@ add_executable(${PROJECT_NAME}
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
         RendererLib
-        BulletSoftBodyAdapter
         soft_body_xpbd_params
 )
 

@@ -4,7 +4,13 @@
 #include "soft_body/xpbd_params.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#ifdef GetObject
+#undef GetObject
+#endif
 #endif
 
 #include <string>
@@ -32,6 +38,8 @@ public:
     int (*softWorldStep)(SoftWorld*, float) = nullptr;
     int (*softWorldGetStats)(const SoftWorld*, SoftWorldStats*) = nullptr;
     SoftBody* (*softBodyCreateCloth)(SoftWorld*, SoftVec3, float, float, size_t, size_t, float) = nullptr;
+    SoftBody* (*softBodyCreateClothHorizontal)(
+        SoftWorld*, SoftVec3, float, float, size_t, size_t, float) = nullptr;
     SoftBody* (*softBodyCreateSphere)(SoftWorld*, SoftVec3, float, size_t,
                                       float, float, float, float, size_t,
                                       float, float, float) = nullptr;
@@ -54,6 +62,7 @@ public:
     SoftBody* (*softBodyCreateCubeEx)(SoftWorld*, SoftVec3, SoftVec3, const SoftBodyParams*) = nullptr;
     int (*softBodySetParams)(SoftBody*, const SoftBodyParams*) = nullptr;
     int (*softBodyGetParams)(const SoftBody*, SoftBodyParams*) = nullptr;
+    int (*softBodySetNodePinned)(SoftBody*, size_t, int) = nullptr;
     float (*softBodyGetMeanInverseMass)(const SoftBody*) = nullptr;
     float (*softBodyGetRestVolume)(const SoftBody*) = nullptr;
     size_t (*softBodyGetEdgeConstraintCount)(const SoftBody*) = nullptr;

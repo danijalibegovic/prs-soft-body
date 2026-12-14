@@ -2,7 +2,7 @@
 #include <spdlog/spdlog.h>
 #include <vector>
 
-#include "BulletSoftBodyScene.h"
+#include "XpbdClothScene.h"
 #include "XpbdSoftBodyScene.h"
 
 int main()
@@ -16,19 +16,19 @@ int main()
         return -1;
     }
 
-    BulletSoftBodyScene bulletSoftBodyScene;
+    XpbdClothScene xpbdClothScene;
     XpbdSoftBodyScene xpbdSoftBodyScene;
 
-    bool bulletSoftBodyOk = bulletSoftBodyScene.Setup();
+    bool xpbdClothOk = xpbdClothScene.Setup();
     bool xpbdSoftBodyOk = xpbdSoftBodyScene.Setup();
 
-    if (!bulletSoftBodyOk)
-        spdlog::error("[TestApp] BulletSoftBodyScene::Setup() failed");
+    if (!xpbdClothOk)
+        spdlog::error("[TestApp] XPBD cloth scene disabled");
     if (!xpbdSoftBodyOk)
         spdlog::warn("[TestApp] XPBD scene disabled");
 
     std::vector<Scene*> scenes;
-    if (bulletSoftBodyOk) scenes.push_back(&bulletSoftBodyScene);
+    if (xpbdClothOk) scenes.push_back(&xpbdClothScene);
     if (xpbdSoftBodyOk) scenes.push_back(&xpbdSoftBodyScene);
 
     for (Scene* scene : scenes)

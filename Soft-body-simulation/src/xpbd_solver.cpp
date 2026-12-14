@@ -1,12 +1,22 @@
 
 #include "soft_body/xpbd_solver.hpp"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 namespace soft_body {
+
+void XPBDSolver::set_parallel_mode(ParallelMode mode) {
+    parallel_mode_ = mode;
+}
+
+ParallelMode XPBDSolver::parallel_mode() const {
+    return parallel_mode_;
+}
 
 void XPBDSolver::add_particle(const Particle& particle) {
     particles.push_back({particle.position, particle.inverse_mass});
@@ -167,15 +177,31 @@ const std::vector<std::size_t>& XPBDSolver::distance_color_offsets() const {
 void XPBDSolver::predict_positions(double dt) {
     const Vec3 gravity_dt = gravity * dt;
 
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        auto& p = particles[i];
-        previous_positions[i] = p.position;
+    if (parallel_mode_ == ParallelMode::IntraBody && !particles.empty()) {
+        const auto count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp parallel for schedule(static)
+        for (std::ptrdiff_t i = 0; i < count; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            auto& p = particles[index];
+            previous_positions[index] = p.position;
 
-        if (p.inverse_mass == 0.0)
-            continue;
+            if (p.inverse_mass == 0.0)
+                continue;
 
-        velocities[i] = velocities[i] + gravity_dt;
-        p.position = p.position + velocities[i] * dt;
+            velocities[index] = velocities[index] + gravity_dt;
+            p.position = p.position + velocities[index] * dt;
+        }
+    } else {
+        for (std::size_t i = 0; i < particles.size(); ++i) {
+            auto& p = particles[i];
+            previous_positions[i] = p.position;
+
+            if (p.inverse_mass == 0.0)
+                continue;
+
+            velocities[i] = velocities[i] + gravity_dt;
+            p.position = p.position + velocities[i] * dt;
+        }
     }
 }
 
@@ -226,31 +252,67 @@ void XPBDSolver::solve_prepared_distance_constraints(
             gradient * (b.inverse_mass * delta_lambda);
     };
 
-    const auto solve_color_ranges = [&]<bool damped, bool masked>() {
+    const auto solve_color_ranges = [&]<bool damped, bool masked, bool parallel>() {
         const std::size_t color_count =
             distance_color_offsets_.empty() ? 0 : distance_color_offsets_.size() - 1;
-        for (std::size_t color = 0; color < color_count; ++color) {
-            for (std::size_t i = distance_color_offsets_[color];
-                 i < distance_color_offsets_[color + 1]; ++i) {
-                if constexpr (masked) {
-                     if ((*include_mask)[i] == 0)
-                         continue;
+        if constexpr (parallel) {
+#pragma omp parallel
+            {
+                for (std::size_t color = 0; color < color_count; ++color) {
+                    const auto begin = static_cast<std::ptrdiff_t>(
+                        distance_color_offsets_[color]);
+                    const auto end = static_cast<std::ptrdiff_t>(
+                        distance_color_offsets_[color + 1]);
+#pragma omp for schedule(static)
+                    for (std::ptrdiff_t i = begin; i < end; ++i) {
+                        const auto index = static_cast<std::size_t>(i);
+                        if constexpr (masked) {
+                            if ((*include_mask)[index] == 0)
+                                continue;
+                        }
+                        solve_constraint.template operator()<damped>(index);
+                    }
                 }
-                solve_constraint.template operator()<damped>(i);
+            }
+        } else {
+            for (std::size_t color = 0; color < color_count; ++color) {
+                for (std::size_t i = distance_color_offsets_[color];
+                     i < distance_color_offsets_[color + 1]; ++i) {
+                    if constexpr (masked) {
+                        if ((*include_mask)[i] == 0)
+                            continue;
+                    }
+                    solve_constraint.template operator()<damped>(i);
+                }
             }
         }
     };
 
-    if (has_distance_damping_) {
-        if (include_mask == nullptr)
-            solve_color_ranges.template operator()<true, false>();
-        else
-            solve_color_ranges.template operator()<true, true>();
+    const bool parallel = parallel_mode_ == ParallelMode::IntraBody;
+    if (parallel) {
+        if (has_distance_damping_) {
+            if (include_mask == nullptr)
+                solve_color_ranges.template operator()<true, false, true>();
+            else
+                solve_color_ranges.template operator()<true, true, true>();
+        } else {
+            if (include_mask == nullptr)
+                solve_color_ranges.template operator()<false, false, true>();
+            else
+                solve_color_ranges.template operator()<false, true, true>();
+        }
     } else {
-        if (include_mask == nullptr)
-            solve_color_ranges.template operator()<false, false>();
-        else
-            solve_color_ranges.template operator()<false, true>();
+        if (has_distance_damping_) {
+            if (include_mask == nullptr)
+                solve_color_ranges.template operator()<true, false, false>();
+            else
+                solve_color_ranges.template operator()<true, true, false>();
+        } else {
+            if (include_mask == nullptr)
+                solve_color_ranges.template operator()<false, false, false>();
+            else
+                solve_color_ranges.template operator()<false, true, false>();
+        }
     }
 }
 
@@ -328,64 +390,145 @@ void XPBDSolver::solve_surface_volume_constraints(double dt) {
         if (constraint.triangle_indices.size() % 3 != 0)
             throw std::invalid_argument("Surface volume indices must form triangles");
 
+        for (const std::uint32_t index : constraint.triangle_indices) {
+            if (index >= particles.size())
+                throw std::out_of_range("Invalid surface volume particle index");
+        }
+
         if (constraint.gradient_scratch.size() != particles.size())
             constraint.gradient_scratch.resize(particles.size());
         std::fill(constraint.gradient_scratch.begin(),
                   constraint.gradient_scratch.end(), Vec3{});
         auto& gradients = constraint.gradient_scratch;
         double volume6 = 0.0;
-        for (std::size_t i = 0; i < constraint.triangle_indices.size(); i += 3) {
-            const std::uint32_t ia = constraint.triangle_indices[i];
-            const std::uint32_t ib = constraint.triangle_indices[i + 1];
-            const std::uint32_t ic = constraint.triangle_indices[i + 2];
-            if (ia >= particles.size() || ib >= particles.size() || ic >= particles.size())
-                throw std::out_of_range("Invalid surface volume particle index");
-
-            const Vec3& a = particles[ia].position;
-            const Vec3& b = particles[ib].position;
-            const Vec3& c = particles[ic].position;
-            const Vec3 bc = b.cross(c);
-
-            volume6 += a.dot(bc);
-            gradients[ia] = gradients[ia] + bc;
-            gradients[ib] = gradients[ib] + c.cross(a);
-            gradients[ic] = gradients[ic] + a.cross(b);
-        }
-
-        const double C = volume6 * inv6 -
-                         constraint.rest_scale * constraint.rest_volume;
-
         const double alpha = constraint.compliance * inv_dt2;
         const double gamma = constraint.compliance * constraint.damping * inv_dt;
-
-        double weighted_gradient_length_squared = 0.0;
-        double rate6 = 0.0;
-        for (std::size_t i = 0; i < particles.size(); ++i) {
-            const double inverse_mass = particles[i].inverse_mass;
-            weighted_gradient_length_squared +=
-                inverse_mass * gradients[i].dot(gradients[i]);
-
-            if (gamma != 0.0) {
-                rate6 += gradients[i].dot(
-                    particles[i].position - previous_positions[i]);
+        if (parallel_mode_ == ParallelMode::IntraBody && !particles.empty()) {
+            const std::size_t thread_count =
+                static_cast<std::size_t>(omp_get_max_threads());
+            if (particles.size() != 0 &&
+                thread_count > std::numeric_limits<std::size_t>::max() / particles.size()) {
+                throw std::length_error("Surface volume scratch size overflow");
             }
-        }
-        weighted_gradient_length_squared *= inv36;
-        const double rate = rate6 * inv6;
+            const std::size_t scratch_size = thread_count * particles.size();
+            surface_volume_thread_scratch_.resize(scratch_size);
+            std::fill(surface_volume_thread_scratch_.begin(),
+                      surface_volume_thread_scratch_.end(), Vec3{});
+            const auto triangle_count = static_cast<std::ptrdiff_t>(
+                constraint.triangle_indices.size() / 3);
+#pragma omp parallel reduction(+:volume6)
+            {
+                const std::size_t thread = static_cast<std::size_t>(omp_get_thread_num());
+                Vec3* thread_gradients =
+                    surface_volume_thread_scratch_.data() + thread * particles.size();
+#pragma omp for schedule(static)
+                for (std::ptrdiff_t triangle = 0; triangle < triangle_count; ++triangle) {
+                    const std::size_t i = static_cast<std::size_t>(triangle) * 3;
+                    const std::uint32_t ia = constraint.triangle_indices[i];
+                    const std::uint32_t ib = constraint.triangle_indices[i + 1];
+                    const std::uint32_t ic = constraint.triangle_indices[i + 2];
+                    const Vec3& a = particles[ia].position;
+                    const Vec3& b = particles[ib].position;
+                    const Vec3& c = particles[ic].position;
+                    const Vec3 bc = b.cross(c);
 
-        const double denominator = (1.0 + gamma) * weighted_gradient_length_squared + alpha;
-        if (denominator < epsilon)
-            continue;
+                    volume6 += a.dot(bc);
+                    thread_gradients[ia] = thread_gradients[ia] + bc;
+                    thread_gradients[ib] = thread_gradients[ib] + c.cross(a);
+                    thread_gradients[ic] = thread_gradients[ic] + a.cross(b);
+                }
+            }
 
-        const double delta_lambda =
-            (-C - alpha * constraint.lambda - gamma * rate) / denominator;
-        constraint.lambda += delta_lambda;
+            double weighted_gradient_length_squared = 0.0;
+            double rate6 = 0.0;
+            const auto particle_count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp parallel for schedule(static) reduction(+:weighted_gradient_length_squared,rate6)
+            for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+                const auto index = static_cast<std::size_t>(i);
+                Vec3 gradient{};
+                for (std::size_t thread = 0; thread < thread_count; ++thread)
+                    gradient = gradient +
+                        surface_volume_thread_scratch_[thread * particles.size() + index];
+                gradients[index] = gradient;
+                const double inverse_mass = particles[index].inverse_mass;
+                weighted_gradient_length_squared +=
+                    inverse_mass * gradient.dot(gradient);
+                if (gamma != 0.0) {
+                    rate6 += gradient.dot(
+                        particles[index].position - previous_positions[index]);
+                }
+            }
 
-        const double position_scale = delta_lambda * inv6;
-        for (std::size_t i = 0; i < particles.size(); ++i) {
-            particles[i].position =
-                particles[i].position +
-                gradients[i] * (particles[i].inverse_mass * position_scale);
+            const double C = volume6 * inv6 -
+                             constraint.rest_scale * constraint.rest_volume;
+            const double rate = rate6 * inv6;
+            weighted_gradient_length_squared *= inv36;
+            const double denominator =
+                (1.0 + gamma) * weighted_gradient_length_squared + alpha;
+            if (denominator < epsilon)
+                continue;
+
+            const double delta_lambda =
+                (-C - alpha * constraint.lambda - gamma * rate) / denominator;
+            constraint.lambda += delta_lambda;
+            const double position_scale = delta_lambda * inv6;
+#pragma omp parallel for schedule(static)
+            for (std::ptrdiff_t i = 0; i < particle_count; ++i) {
+                const auto index = static_cast<std::size_t>(i);
+                particles[index].position =
+                    particles[index].position +
+                    gradients[index] *
+                        (particles[index].inverse_mass * position_scale);
+            }
+        } else {
+            for (std::size_t i = 0; i < constraint.triangle_indices.size(); i += 3) {
+                const std::uint32_t ia = constraint.triangle_indices[i];
+                const std::uint32_t ib = constraint.triangle_indices[i + 1];
+                const std::uint32_t ic = constraint.triangle_indices[i + 2];
+                const Vec3& a = particles[ia].position;
+                const Vec3& b = particles[ib].position;
+                const Vec3& c = particles[ic].position;
+                const Vec3 bc = b.cross(c);
+
+                volume6 += a.dot(bc);
+                gradients[ia] = gradients[ia] + bc;
+                gradients[ib] = gradients[ib] + c.cross(a);
+                gradients[ic] = gradients[ic] + a.cross(b);
+            }
+
+            const double C = volume6 * inv6 -
+                             constraint.rest_scale * constraint.rest_volume;
+
+            double weighted_gradient_length_squared = 0.0;
+            double rate6 = 0.0;
+            for (std::size_t i = 0; i < particles.size(); ++i) {
+                const double inverse_mass = particles[i].inverse_mass;
+                weighted_gradient_length_squared +=
+                    inverse_mass * gradients[i].dot(gradients[i]);
+
+                if (gamma != 0.0) {
+                    rate6 += gradients[i].dot(
+                        particles[i].position - previous_positions[i]);
+                }
+            }
+            weighted_gradient_length_squared *= inv36;
+            const double rate = rate6 * inv6;
+
+            const double denominator =
+                (1.0 + gamma) * weighted_gradient_length_squared + alpha;
+            if (denominator < epsilon)
+                continue;
+
+            const double delta_lambda =
+                (-C - alpha * constraint.lambda - gamma * rate) / denominator;
+            constraint.lambda += delta_lambda;
+
+            const double position_scale = delta_lambda * inv6;
+            for (std::size_t i = 0; i < particles.size(); ++i) {
+                particles[i].position =
+                    particles[i].position +
+                    gradients[i] * (particles[i].inverse_mass * position_scale);
+            }
         }
     }
 }
@@ -393,14 +536,30 @@ void XPBDSolver::solve_surface_volume_constraints(double dt) {
 
 void XPBDSolver::update_velocities(double dt) {
     const double inv_dt = 1.0 / dt;
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        auto& p = particles[i];
-        if (p.inverse_mass == 0.0) {
-            velocities[i] = {0.0, 0.0, 0.0};
-            continue;
-        }
+    if (parallel_mode_ == ParallelMode::IntraBody) {
+        const auto count = static_cast<std::ptrdiff_t>(particles.size());
+#pragma omp parallel for schedule(static)
+        for (std::ptrdiff_t i = 0; i < count; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            auto& p = particles[index];
+            if (p.inverse_mass == 0.0) {
+                velocities[index] = {0.0, 0.0, 0.0};
+                continue;
+            }
 
-        velocities[i] = (p.position - previous_positions[i]) * inv_dt;
+            velocities[index] =
+                (p.position - previous_positions[index]) * inv_dt;
+        }
+    } else {
+        for (std::size_t i = 0; i < particles.size(); ++i) {
+            auto& p = particles[i];
+            if (p.inverse_mass == 0.0) {
+                velocities[i] = {0.0, 0.0, 0.0};
+                continue;
+            }
+
+            velocities[i] = (p.position - previous_positions[i]) * inv_dt;
+        }
     }
 }
 

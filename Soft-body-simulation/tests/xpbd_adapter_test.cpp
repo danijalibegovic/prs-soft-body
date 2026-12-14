@@ -1,6 +1,7 @@
 
 #include "physics/SoftBodyAdapter.h"
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -13,11 +14,137 @@ void check(bool condition, const char* message) {
         throw std::runtime_error(message);
 }
 
+void test_parallel_modes() {
+    constexpr std::array<int, 3> modes{{
+        SOFT_PARALLEL_SERIAL,
+        SOFT_PARALLEL_INTRA_BODY,
+        SOFT_PARALLEL_INTER_BODY
+    }};
+    std::array<std::vector<SoftVec3>, 3> positions;
+
+    for (std::size_t mode_index = 0; mode_index < modes.size(); ++mode_index) {
+        SoftWorld* world = softWorldCreate({0.0f, -9.81f, 0.0f});
+        check(world != nullptr, "Parallel-mode world creation failed");
+        try {
+            const SoftWorldSettings settings{1, 1.0f, modes[mode_index]};
+            check(softWorldSetSettings(world, &settings) == 1,
+                  "Parallel mode setting was rejected");
+            SoftWorldSettings copied_settings{};
+            check(softWorldGetSettings(world, &copied_settings) == 1 &&
+                  copied_settings.parallel_mode == modes[mode_index],
+                  "Parallel mode setting did not round-trip");
+            const SoftWorldSettings invalid_settings{1, 1.0f, 99};
+            check(softWorldSetSettings(world, &invalid_settings) == 0,
+                  "Invalid parallel mode was accepted");
+
+            SoftBody* cloth = softBodyCreateCloth(
+                world, {-1.0f, 3.0f, -1.0f}, 2.0f, 2.0f, 4, 4, 1.0f);
+            check(cloth != nullptr, "Parallel-mode cloth creation failed");
+            SoftBody* cube_a = softBodyCreateCube(
+                world, {-0.45f, 4.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 1.0f);
+            SoftBody* cube_b = softBodyCreateCube(
+                world, {0.45f, 4.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 1.0f);
+            SoftBody* sphere = softBodyCreateSphere(
+                world, {0.0f, 7.0f, 0.0f}, 0.5f, 1, 1.0f,
+                1e-7f, 2e-5f, 1e-8f, 1, 0.0f, 0.35f, 0.0f);
+            check(cube_a != nullptr && cube_b != nullptr && sphere != nullptr,
+                  "Parallel-mode collision body creation failed");
+            check(softWorldStep(world, 1.0f / 60.0f) == 1,
+                  "Parallel-mode simulation step failed");
+
+            for (const SoftBody* body : {cloth, cube_a, cube_b, sphere}) {
+                const std::size_t old_size = positions[mode_index].size();
+                const std::size_t count = softBodyGetNodeCount(body);
+                positions[mode_index].resize(old_size + count);
+                check(softBodyCopyNodePositions(
+                          body, positions[mode_index].data() + old_size, count) == count,
+                      "Parallel-mode position copy failed");
+            }
+        } catch (...) {
+            softWorldDestroy(world);
+            throw;
+        }
+        softWorldDestroy(world);
+    }
+
+    for (std::size_t mode = 1; mode < positions.size(); ++mode) {
+        check(positions[mode].size() == positions[0].size(),
+              "Parallel modes produced different particle counts");
+        for (std::size_t i = 0; i < positions[0].size(); ++i) {
+            check(std::abs(positions[mode][i].x - positions[0][i].x) < 1e-5f &&
+                  std::abs(positions[mode][i].y - positions[0][i].y) < 1e-5f &&
+                  std::abs(positions[mode][i].z - positions[0][i].z) < 1e-5f,
+                  "Parallel mode changed the cloth trajectory");
+        }
+    }
+}
+
+void test_cloth_pinning() {
+    SoftWorld* world = softWorldCreate({0.0f, -9.81f, 0.0f});
+    check(world != nullptr, "Pinning-test world creation failed");
+    try {
+        SoftBody* cloth = softBodyCreateCloth(
+            world, {-1.0f, 2.0f, 0.0f}, 2.0f, 2.0f, 2, 2, 1.0f);
+        check(cloth != nullptr, "Pinning-test cloth creation failed");
+        check(std::abs(softBodyGetMeanInverseMass(cloth) - 9.0f) < 1e-5f,
+              "Unexpected initial cloth inverse mass");
+        check(softBodySetNodePinned(cloth, 0, 1) == 1,
+              "Could not pin cloth node");
+        check(std::abs(softBodyGetMeanInverseMass(cloth) - 8.0f) < 1e-5f,
+              "Pinned node retained inverse mass");
+
+        SoftBodyParams params{};
+        check(softBodyGetParams(cloth, &params) == 1,
+              "Could not read cloth parameters");
+        params.total_mass = 2.0f;
+        check(softBodySetParams(cloth, &params) == 1,
+              "Could not update cloth mass");
+        check(softBodySetNodePinned(cloth, 0, 0) == 1,
+              "Could not unpin cloth node");
+        check(std::abs(softBodyGetMeanInverseMass(cloth) - 4.5f) < 1e-5f,
+              "Unpinning did not restore the mass-adjusted inverse mass");
+    } catch (...) {
+        softWorldDestroy(world);
+        throw;
+    }
+    softWorldDestroy(world);
+}
+
+void test_horizontal_cloth_plane() {
+    SoftWorld* world = softWorldCreate({0.0f, -9.81f, 0.0f});
+    check(world != nullptr, "Horizontal-cloth world creation failed");
+    try {
+        SoftBody* cloth = softBodyCreateClothHorizontal(
+            world, {-1.0f, 4.0f, -2.0f}, 2.0f, 3.0f, 2, 3, 1.0f);
+        check(cloth != nullptr, "Horizontal-cloth creation failed");
+        std::vector<SoftVec3> positions(softBodyGetNodeCount(cloth));
+        check(softBodyCopyNodePositions(cloth, positions.data(), positions.size()) ==
+                  positions.size(),
+              "Could not read horizontal-cloth positions");
+        for (const SoftVec3& position : positions)
+            check(std::abs(position.y - 4.0f) < 1e-5f,
+                  "Horizontal cloth is not parallel to the ground");
+        check(std::abs(positions.front().z + 2.0f) < 1e-5f &&
+              std::abs(positions.back().z - 1.0f) < 1e-5f,
+              "Horizontal-cloth depth extent is incorrect");
+    } catch (...) {
+        softWorldDestroy(world);
+        throw;
+    }
+    softWorldDestroy(world);
+}
+
 int main() {
     SoftWorld* world = nullptr;
 
     try {
         std::cout << "=== XPBD ADAPTER TEST ===\n";
+        test_parallel_modes();
+        std::cout << "[PASS] Parallel execution modes\n";
+        test_cloth_pinning();
+        std::cout << "[PASS] Cloth node pinning\n";
+        test_horizontal_cloth_plane();
+        std::cout << "[PASS] Horizontal cloth orientation\n";
 
         world = softWorldCreate({0.0f, -9.81f, 0.0f});
         check(world != nullptr, "World creation failed");

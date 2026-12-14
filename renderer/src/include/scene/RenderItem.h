@@ -27,6 +27,7 @@ struct RenderFlags {
     bool visible       = true;
     bool castShadow    = true;
     bool receiveShadow = true;
+    bool doubleSided   = false;
 };
 
 /// One renderable object for a single frame.

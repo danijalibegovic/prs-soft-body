@@ -37,6 +37,12 @@ enum {
     SOFT_SPHERE_MESH_BULLET_ELLIPSOID = 1 /* resolution = Bullet CreateEllipsoid res (3 + res nodes) */
 };
 
+enum {
+    SOFT_PARALLEL_SERIAL = 0,      /* deterministic single-thread execution */
+    SOFT_PARALLEL_INTRA_BODY = 1,  /* parallel work within one soft body */
+    SOFT_PARALLEL_INTER_BODY = 2   /* parallel work across independent bodies */
+};
+
 typedef struct SoftSphereDesc {
     float center_x, center_y, center_z;
     float radius;
@@ -48,6 +54,7 @@ typedef struct SoftSphereDesc {
 typedef struct SoftWorldSettings {
     int substeps;              /* XPBD substeps per softWorldStep call (>= 1) */
     float ground_friction;     /* friction of the y = 0 ground (Bullet ground body: 0.8) */
+    int parallel_mode;         /* SOFT_PARALLEL_*; SOFT_PARALLEL_SERIAL by default */
 } SoftWorldSettings;
 
 #ifdef __cplusplus
