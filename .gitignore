@@ -6,3 +6,8 @@
 
 # Local ImGui settings
 /imgui.ini
+
+/build-*/
+/out/
+/cmake-build-*/
+.vscode/
