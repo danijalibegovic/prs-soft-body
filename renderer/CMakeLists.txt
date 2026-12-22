@@ -10,7 +10,7 @@ endif()
 
 # XPBD - koristi lokalni projekat iz zajednickog repozitorija
 add_subdirectory(
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Soft-body-simulation"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../project1"
     "${CMAKE_CURRENT_BINARY_DIR}/xpbd-build"
 )
 
