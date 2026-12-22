@@ -1,13 +1,13 @@
-# build folderi (na bilo kojoj dubini, za oba projekta)
-build/
-out/
-cmake-build-*/
+# Build files
+/build/
 
-# Visual Studio
-.vs/
-*.user
-*.suo
+# Simulation output
+/bullet_soft_body.csv
 
-# CMake generisani fajlovi
-CMakeCache.txt
-CMakeFiles/
+# Local ImGui settings
+/imgui.ini
+
+/build-*/
+/out/
+/cmake-build-*/
+.vscode/
